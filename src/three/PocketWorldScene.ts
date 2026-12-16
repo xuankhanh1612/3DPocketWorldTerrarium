@@ -22,6 +22,23 @@ import {
   disposeHierarchy,
   SpacePlanetEntity,
 } from './SpacePlanets';
+import {
+  BossState,
+  CargoType,
+  MultiplayerPlayerState,
+  PlowEmoteType,
+  SnowNodeState,
+} from '../types/multiplayer';
+import {
+  BossEntity,
+  CargoProjectileEntity,
+  createCargoProjectileMesh,
+  createFrostTitanBossEntity,
+  createSnowNodeEntity,
+  createSnowPlowCharacterEntity,
+  SnowNodeEntity,
+  SnowPlowEntity,
+} from './SnowPlowCharacters';
 import { createRoomEnvTexture } from '../utils/textures';
 import {
   BalloonEntity,
@@ -152,6 +169,41 @@ export class PocketWorldController {
   private placementPreviewColor = '#8ad16b';
   private onCoordinatePick?: (x: number, y: number, z: number) => void;
   private onCoordinateHover?: (coord: { x: number; y: number; z: number } | null) => void;
+
+  // Multiplayer Cozy Snow Plow Characters, Snow/Grass Cargo & Frost Titan Boss
+  private snowPlowGroup!: THREE.Group;
+  private snowPlowEntities = new Map<string, SnowPlowEntity>();
+  private snowNodeEntities = new Map<string, SnowNodeEntity>();
+  private bossEntity: BossEntity | null = null;
+  private cargoProjectiles: CargoProjectileEntity[] = [];
+  private floraHarvestCooldowns = new WeakMap<PlacedObjectEntity, number>();
+  private selfPlayerId: string | null = null;
+  private multiplayerDrivingEnabled = false;
+  private followSelfPlow = false;
+  private virtualDriveInput = { forward: 0, turn: 0, boost: false };
+  private lastRamAt = 0;
+  private lastReportedCargoMass = -1;
+  private lastReportedCargoType: CargoType = 'snow';
+  private onLocalPlowMove?: (
+    dir: [number, number, number],
+    yaw: number,
+    speed: number,
+    plowActive: boolean,
+    boostActive: boolean,
+    cargoMass: number,
+    cargoType: CargoType,
+  ) => void;
+  private onLocalPlowToggle?: (plowActive: boolean) => void;
+  private onLocalBossAttack?: (
+    mode: 'throw' | 'ram',
+    cargoMass: number,
+    cargoType: CargoType,
+    originDir: [number, number, number],
+  ) => void;
+  private onLocalCargoChange?: (
+    cargoMass: number,
+    cargoType: CargoType,
+  ) => void;
 
   private wellDirection = new THREE.Vector3(-0.16, 0.22, 0.96).normalize();
   private pastureCenter = new THREE.Vector3(-0.20, -0.15, 0.97).normalize();
@@ -292,6 +344,9 @@ export class PocketWorldController {
 
     this.effectsGroup = new THREE.Group();
     this.planetRoot.add(this.effectsGroup);
+
+    this.snowPlowGroup = new THREE.Group();
+    this.planetRoot.add(this.snowPlowGroup);
 
     // 4. Celestial Bodies (Small glowing Sun & Pale Moon on opposing sides of curved path)
     this.initCelestialBodies();
@@ -2661,6 +2716,443 @@ export class PocketWorldController {
     this.syncSpacePlanetsState();
   }
 
+  // ==================== MULTIPLAYER COZY SNOW PLOW ====================
+
+  public setMultiplayerCallbacks(
+    onMove?: (
+      dir: [number, number, number],
+      yaw: number,
+      speed: number,
+      plowActive: boolean,
+      boostActive: boolean,
+      cargoMass: number,
+      cargoType: CargoType,
+    ) => void,
+    onPlowToggle?: (plowActive: boolean) => void,
+    onBossAttack?: (
+      mode: 'throw' | 'ram',
+      cargoMass: number,
+      cargoType: CargoType,
+      originDir: [number, number, number],
+    ) => void,
+    onCargoChange?: (cargoMass: number, cargoType: CargoType) => void,
+  ) {
+    this.onLocalPlowMove = onMove;
+    this.onLocalPlowToggle = onPlowToggle;
+    this.onLocalBossAttack = onBossAttack;
+    this.onLocalCargoChange = onCargoChange;
+  }
+
+  public setMultiplayerDrivingEnabled(enabled: boolean) {
+    this.multiplayerDrivingEnabled = enabled;
+    if (enabled) {
+      this.introSpinActive = false;
+    }
+  }
+
+  public setMultiplayerFollowSelf(enabled: boolean) {
+    this.followSelfPlow = enabled;
+  }
+
+  public setLocalPlowActive(active: boolean) {
+    if (!this.selfPlayerId) return;
+    const selfEntity = this.snowPlowEntities.get(this.selfPlayerId);
+    if (!selfEntity) return;
+    selfEntity.plowActive = active;
+    this.onLocalPlowMove?.(
+      [
+        Number(selfEntity.dir.x.toFixed(5)),
+        Number(selfEntity.dir.y.toFixed(5)),
+        Number(selfEntity.dir.z.toFixed(5)),
+      ],
+      Number(selfEntity.yaw.toFixed(4)),
+      selfEntity.speed,
+      selfEntity.plowActive,
+      selfEntity.boostActive,
+      Math.round(selfEntity.cargoMass),
+      selfEntity.cargoType,
+    );
+  }
+
+  public setVirtualDriveInput(forward: number, turn: number, boost = false) {
+    this.virtualDriveInput.forward = THREE.MathUtils.clamp(forward, -1, 1);
+    this.virtualDriveInput.turn = THREE.MathUtils.clamp(turn, -1, 1);
+    this.virtualDriveInput.boost = boost;
+  }
+
+  public dustPlanetWithSnow() {
+    this.terrain.dustPlanetWithSnow(0.92);
+  }
+
+  public syncMultiplayerRoom(
+    selfId: string | null,
+    players: MultiplayerPlayerState[],
+    snowNodes: SnowNodeState[],
+    boss?: BossState,
+  ) {
+    this.selfPlayerId = selfId;
+
+    const incomingPlayerIds = new Set(players.map((p) => p.id));
+    for (const [pid, entity] of this.snowPlowEntities.entries()) {
+      if (!incomingPlayerIds.has(pid)) {
+        this.snowPlowGroup.remove(entity.mesh);
+        entity.dispose();
+        this.snowPlowEntities.delete(pid);
+      }
+    }
+
+    for (const p of players) {
+      this.upsertMultiplayerPlayer(p);
+    }
+
+    const incomingNodeIds = new Set(snowNodes.map((n) => n.id));
+    for (const [nid, nodeEntity] of this.snowNodeEntities.entries()) {
+      if (!incomingNodeIds.has(nid)) {
+        this.snowPlowGroup.remove(nodeEntity.mesh);
+        disposeHierarchy(nodeEntity.mesh);
+        this.snowNodeEntities.delete(nid);
+      }
+    }
+
+    for (const node of snowNodes) {
+      const existing = this.snowNodeEntities.get(node.id);
+      if (existing) {
+        existing.state = { ...node };
+        existing.dir.set(node.dir[0], node.dir[1], node.dir[2]).normalize();
+        existing.mesh.visible = node.active || existing.scaleFactor > 0.05;
+      } else {
+        const entity = createSnowNodeEntity(node);
+        this.snowNodeEntities.set(node.id, entity);
+        this.snowPlowGroup.add(entity.mesh);
+        this.orientObjectOnSurface(entity.mesh, entity.dir, entity.phase);
+      }
+    }
+
+    if (boss) {
+      this.applyBossUpdated(boss);
+    }
+  }
+
+  public upsertMultiplayerPlayer(player: MultiplayerPlayerState) {
+    const isSelf = player.id === this.selfPlayerId;
+    const existing = this.snowPlowEntities.get(player.id);
+    if (!existing) {
+      const entity = createSnowPlowCharacterEntity(
+        player.id,
+        player.characterId,
+        player.name,
+        player.snowCleared,
+        isSelf,
+        player.dir,
+        player.yaw,
+      );
+      entity.plowActive = player.plowActive;
+      entity.boostActive = player.boostActive;
+      entity.cargoMass = player.cargoMass ?? 0;
+      entity.cargoType = player.cargoType ?? 'snow';
+      if (player.emote && player.emoteUntil > Date.now()) {
+        entity.setEmote(player.emote, player.emoteUntil);
+      }
+      this.snowPlowEntities.set(player.id, entity);
+      this.snowPlowGroup.add(entity.mesh);
+      const surf = this.terrain.getSurfacePointAndNormal(entity.dir);
+      this.orientObjectOnSurface(
+        entity.mesh,
+        entity.dir,
+        entity.yaw,
+        0.002,
+        surf.isWater,
+      );
+      if (isSelf) {
+        this.lastReportedCargoMass = Math.round(entity.cargoMass);
+        this.lastReportedCargoType = entity.cargoType;
+        this.onLocalCargoChange?.(this.lastReportedCargoMass, entity.cargoType);
+      }
+      return;
+    }
+
+    if (existing.characterId !== player.characterId) {
+      existing.rebuildSkin(
+        player.characterId,
+        player.name,
+        player.snowCleared,
+        isSelf,
+      );
+    } else if (
+      existing.name !== player.name ||
+      existing.snowCleared !== player.snowCleared ||
+      existing.isSelf !== isSelf
+    ) {
+      existing.updateLabel(player.name, player.snowCleared, isSelf);
+    }
+
+    if (!isSelf) {
+      existing.targetDir
+        .set(player.dir[0], player.dir[1], player.dir[2])
+        .normalize();
+      existing.targetYaw = player.yaw;
+      existing.speed = player.speed;
+      existing.plowActive = player.plowActive;
+      existing.boostActive = player.boostActive;
+      existing.cargoMass = player.cargoMass ?? existing.cargoMass;
+      existing.cargoType = player.cargoType ?? existing.cargoType;
+    }
+  }
+
+  public removeMultiplayerPlayer(playerId: string) {
+    const entity = this.snowPlowEntities.get(playerId);
+    if (!entity) return;
+    this.snowPlowGroup.remove(entity.mesh);
+    entity.dispose();
+    this.snowPlowEntities.delete(playerId);
+  }
+
+  public applyMultiplayerEmote(
+    playerId: string,
+    emote: PlowEmoteType,
+    emoteUntil: number,
+  ) {
+    const entity = this.snowPlowEntities.get(playerId);
+    if (!entity) return;
+    entity.setEmote(emote, emoteUntil);
+    if (emote === 'sparkle') {
+      this.emitSparklesAtDir(entity.dir, '#ffe484');
+    }
+  }
+
+  public applySnowCollected(
+    nodeId: string,
+    playerId: string,
+    snowCleared: number,
+  ) {
+    const nodeEntity = this.snowNodeEntities.get(nodeId);
+    if (nodeEntity) {
+      nodeEntity.state.active = false;
+      this.emitSparklesAtDir(nodeEntity.dir, '#ffffff');
+    }
+    const playerEntity = this.snowPlowEntities.get(playerId);
+    if (playerEntity) {
+      playerEntity.updateLabel(
+        playerEntity.name,
+        snowCleared,
+        playerEntity.id === this.selfPlayerId,
+      );
+      if (playerId === this.selfPlayerId) {
+        const hasSnow = this.terrain.hasSnowAtDirection(playerEntity.dir);
+        playerEntity.cargoType = hasSnow ? 'snow' : playerEntity.cargoType;
+        playerEntity.cargoMass = Math.min(100, playerEntity.cargoMass + 22);
+        const rounded = Math.round(playerEntity.cargoMass);
+        this.lastReportedCargoMass = rounded;
+        this.lastReportedCargoType = playerEntity.cargoType;
+        this.onLocalCargoChange?.(rounded, playerEntity.cargoType);
+      }
+      this.emitSparklesAtDir(playerEntity.dir, '#bfe8ff');
+    }
+  }
+
+  public applySnowRespawned(nodes: SnowNodeState[]) {
+    for (const node of nodes) {
+      const entity = this.snowNodeEntities.get(node.id);
+      if (entity) {
+        entity.state = { ...node };
+        entity.mesh.visible = true;
+        entity.scaleFactor = 0.05;
+        this.emitSparklesAtDir(entity.dir, '#e3f4ff');
+      }
+    }
+  }
+
+  public applyBossUpdated(boss: BossState) {
+    if (!this.bossEntity) {
+      const entity = createFrostTitanBossEntity(boss);
+      this.bossEntity = entity;
+      this.snowPlowGroup.add(entity.mesh);
+      const surf = this.terrain.getSurfacePointAndNormal(entity.dir);
+      this.orientObjectOnSurface(
+        entity.mesh,
+        entity.dir,
+        entity.yaw,
+        0.002,
+        surf.isWater,
+      );
+    } else {
+      const wasActive = this.bossEntity.state.active;
+      this.bossEntity.updateHpBar(boss);
+      if (!wasActive && boss.active) {
+        this.emitSparklesAtDir(this.bossEntity.dir, '#7ee8ff');
+      }
+    }
+  }
+
+  public applyBossHit(data: {
+    boss: BossState;
+    attackerId: string;
+    mode: 'throw' | 'ram';
+    cargoType: CargoType;
+    originDir: [number, number, number];
+    attackerSnowCleared: number;
+    attackerCargoMass: number;
+  }) {
+    this.applyBossUpdated(data.boss);
+    if (this.bossEntity) {
+      this.bossEntity.hitFlashTimer = 0.28;
+    }
+    const attacker = this.snowPlowEntities.get(data.attackerId);
+    if (attacker) {
+      attacker.updateLabel(
+        attacker.name,
+        data.attackerSnowCleared,
+        attacker.id === this.selfPlayerId,
+      );
+      attacker.cargoMass = data.attackerCargoMass;
+      if (attacker.id === this.selfPlayerId) {
+        this.lastReportedCargoMass = data.attackerCargoMass;
+        this.lastReportedCargoType = attacker.cargoType;
+        this.onLocalCargoChange?.(data.attackerCargoMass, attacker.cargoType);
+      }
+    }
+
+    const bossDir = new THREE.Vector3(
+      data.boss.dir[0],
+      data.boss.dir[1],
+      data.boss.dir[2],
+    ).normalize();
+
+    if (data.mode === 'throw') {
+      const projMesh = createCargoProjectileMesh(data.cargoType);
+      const fromDir = new THREE.Vector3(
+        data.originDir[0],
+        data.originDir[1],
+        data.originDir[2],
+      ).normalize();
+      this.snowPlowGroup.add(projMesh);
+      this.cargoProjectiles.push({
+        mesh: projMesh,
+        fromDir,
+        toDir: bossDir.clone(),
+        age: 0,
+        duration: 0.36,
+        cargoType: data.cargoType,
+      });
+    } else {
+      this.emitSparklesAtDir(
+        bossDir,
+        data.cargoType === 'grass' ? '#9be36b' : '#7ee8ff',
+      );
+    }
+  }
+
+  public applyBossDefeated(
+    boss: BossState,
+    killerId: string,
+    killerSnowCleared: number,
+  ) {
+    this.applyBossUpdated(boss);
+    const bossDir = new THREE.Vector3(
+      boss.dir[0],
+      boss.dir[1],
+      boss.dir[2],
+    ).normalize();
+    this.emitSparklesAtDir(bossDir, '#ffd966');
+    this.emitSparklesAtDir(bossDir, '#7ee8ff');
+    const killer = this.snowPlowEntities.get(killerId);
+    if (killer) {
+      killer.updateLabel(
+        killer.name,
+        killerSnowCleared,
+        killer.id === this.selfPlayerId,
+      );
+    }
+  }
+
+  public triggerLaunchCargoAtBoss() {
+    if (!this.selfPlayerId || !this.bossEntity || !this.bossEntity.state.active) {
+      return;
+    }
+    const selfEntity = this.snowPlowEntities.get(this.selfPlayerId);
+    if (!selfEntity) return;
+    this.onLocalBossAttack?.(
+      'throw',
+      Math.round(selfEntity.cargoMass),
+      selfEntity.cargoType,
+      [
+        Number(selfEntity.dir.x.toFixed(5)),
+        Number(selfEntity.dir.y.toFixed(5)),
+        Number(selfEntity.dir.z.toFixed(5)),
+      ],
+    );
+  }
+
+  public focusBoss() {
+    if (!this.bossEntity) return;
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+    this.focusedPlanetId = null;
+
+    const camDir = this.camTargetPos
+      .clone()
+      .sub(this.camTargetLook)
+      .normalize();
+    const targetFacing = camDir
+      .clone()
+      .lerp(new THREE.Vector3(0, 0.35, 0.94), 0.35)
+      .normalize();
+    this.targetPlanetQuat = new THREE.Quaternion().setFromUnitVectors(
+      this.bossEntity.dir.clone().normalize(),
+      targetFacing,
+    );
+    this.angularVelocity.set(0, 0);
+  }
+
+  public focusMultiplayerPlayer(playerId: string) {
+    const entity = this.snowPlowEntities.get(playerId);
+    if (!entity) return;
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+    this.focusedPlanetId = null;
+
+    // Orient the planet so the selected snow plow faces the camera
+    const camDir = this.camTargetPos
+      .clone()
+      .sub(this.camTargetLook)
+      .normalize();
+    const targetFacing = camDir.clone().lerp(new THREE.Vector3(0, 0.35, 0.94), 0.35).normalize();
+    this.targetPlanetQuat = new THREE.Quaternion().setFromUnitVectors(
+      entity.dir.clone().normalize(),
+      targetFacing,
+    );
+    this.angularVelocity.set(0, 0);
+  }
+
+  public clearMultiplayerEntities() {
+    this.selfPlayerId = null;
+    this.multiplayerDrivingEnabled = false;
+    this.lastReportedCargoMass = -1;
+    for (const entity of this.snowPlowEntities.values()) {
+      this.snowPlowGroup.remove(entity.mesh);
+      entity.dispose();
+    }
+    this.snowPlowEntities.clear();
+
+    for (const nodeEntity of this.snowNodeEntities.values()) {
+      this.snowPlowGroup.remove(nodeEntity.mesh);
+      disposeHierarchy(nodeEntity.mesh);
+    }
+    this.snowNodeEntities.clear();
+
+    if (this.bossEntity) {
+      this.snowPlowGroup.remove(this.bossEntity.mesh);
+      this.bossEntity.dispose();
+      this.bossEntity = null;
+    }
+
+    for (const proj of this.cargoProjectiles) {
+      this.snowPlowGroup.remove(proj.mesh);
+      disposeHierarchy(proj.mesh);
+    }
+    this.cargoProjectiles = [];
+  }
+
   public resetWorldView() {
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
@@ -3677,6 +4169,27 @@ export class PocketWorldController {
         this.zoomBy(1 / 1.18);
       } else if (e.key === '0' || e.code === 'KeyR') {
         this.resetWorldView();
+      } else if (e.code === 'KeyP' && this.multiplayerDrivingEnabled && this.selfPlayerId) {
+        const selfEntity = this.snowPlowEntities.get(this.selfPlayerId);
+        if (selfEntity) {
+          selfEntity.plowActive = !selfEntity.plowActive;
+          this.onLocalPlowToggle?.(selfEntity.plowActive);
+          this.onLocalPlowMove?.(
+            [
+              Number(selfEntity.dir.x.toFixed(5)),
+              Number(selfEntity.dir.y.toFixed(5)),
+              Number(selfEntity.dir.z.toFixed(5)),
+            ],
+            Number(selfEntity.yaw.toFixed(4)),
+            selfEntity.speed,
+            selfEntity.plowActive,
+            selfEntity.boostActive,
+            Math.round(selfEntity.cargoMass),
+            selfEntity.cargoType,
+          );
+        }
+      } else if (e.code === 'KeyF' && this.multiplayerDrivingEnabled && this.selfPlayerId) {
+        this.triggerLaunchCargoAtBoss();
       } else if (e.code === 'Space') {
         e.preventDefault();
         this.setAutoRotate(!this.autoRotate);
@@ -3803,23 +4316,27 @@ export class PocketWorldController {
         }
       }
     } else if (!this.tourActive) {
-      // Keyboard 3D rotation (Arrows / WASD / Q & E)
+      // Keyboard 3D rotation (Arrows / WASD / Q & E) — skipped for WASD/Arrows when driving Snow Plow
       if (this.pressedKeys.size > 0) {
         const rotSpeed = 1.45 * dt;
         let kYaw = 0;
         let kPitch = 0;
         let kRoll = 0;
-        if (this.pressedKeys.has('ArrowLeft') || this.pressedKeys.has('KeyA')) {
-          kYaw -= rotSpeed;
-        }
-        if (this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD')) {
-          kYaw += rotSpeed;
-        }
-        if (this.pressedKeys.has('ArrowUp') || this.pressedKeys.has('KeyW')) {
-          kPitch -= rotSpeed;
-        }
-        if (this.pressedKeys.has('ArrowDown') || this.pressedKeys.has('KeyS')) {
-          kPitch += rotSpeed;
+        const drivingSelf =
+          this.multiplayerDrivingEnabled && Boolean(this.selfPlayerId);
+        if (!drivingSelf) {
+          if (this.pressedKeys.has('ArrowLeft') || this.pressedKeys.has('KeyA')) {
+            kYaw -= rotSpeed;
+          }
+          if (this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD')) {
+            kYaw += rotSpeed;
+          }
+          if (this.pressedKeys.has('ArrowUp') || this.pressedKeys.has('KeyW')) {
+            kPitch -= rotSpeed;
+          }
+          if (this.pressedKeys.has('ArrowDown') || this.pressedKeys.has('KeyS')) {
+            kPitch += rotSpeed;
+          }
         }
         if (this.pressedKeys.has('KeyQ')) {
           kRoll -= rotSpeed;
@@ -4735,6 +5252,9 @@ export class PocketWorldController {
       }
     }
 
+    // 14d. Animate Multiplayer Cozy Snow Plow Characters & Snow Drift Nodes
+    this.updateMultiplayerSnowPlows(dt, elapsed, nightFactor, twilightFactor);
+
     // 15. Update Sparkle Bursts
     for (let i = this.sparkles.length - 1; i >= 0; i--) {
       const b = this.sparkles[i];
@@ -5001,10 +5521,440 @@ export class PocketWorldController {
     return hitBoundary;
   }
 
+  private updateMultiplayerSnowPlows(
+    dt: number,
+    elapsed: number,
+    nightFactor: number,
+    twilightFactor: number,
+  ) {
+    const now = Date.now();
+    const lampBoost = 0.65 + nightFactor * 1.45 + twilightFactor * 0.7;
+
+    // 1. Update Snow Drift Nodes (pop-in/out & crystal spin)
+    for (const nodeEntity of this.snowNodeEntities.values()) {
+      const targetScale = nodeEntity.state.active ? 1.0 : 0.0;
+      nodeEntity.scaleFactor = THREE.MathUtils.lerp(
+        nodeEntity.scaleFactor,
+        targetScale,
+        1.0 - Math.exp(-dt * 9.0),
+      );
+      if (nodeEntity.scaleFactor < 0.02 && !nodeEntity.state.active) {
+        nodeEntity.mesh.visible = false;
+      } else {
+        nodeEntity.mesh.visible = true;
+        nodeEntity.mesh.scale.setScalar(Math.max(0.02, nodeEntity.scaleFactor));
+        if (nodeEntity.gemMesh) {
+          nodeEntity.gemMesh.rotation.y += dt * 1.8;
+          nodeEntity.gemMesh.position.y =
+            0.025 + Math.sin(elapsed * 3.0 + nodeEntity.phase) * 0.0022;
+        }
+        const surf = this.terrain.getSurfacePointAndNormal(nodeEntity.dir);
+        this.orientObjectOnSurface(
+          nodeEntity.mesh,
+          nodeEntity.dir,
+          nodeEntity.phase,
+          0,
+          surf.isWater,
+        );
+      }
+    }
+
+    // 2. Drive Self Player (Parallel-transport spherical steering) & Interpolate Remote Players
+    for (const entity of this.snowPlowEntities.values()) {
+      const isSelf = entity.id === this.selfPlayerId;
+
+      if (isSelf && this.multiplayerDrivingEnabled && !this.tourActive) {
+        let fwdInput = this.virtualDriveInput.forward;
+        let turnInput = this.virtualDriveInput.turn;
+        let boostInput = this.virtualDriveInput.boost;
+
+        if (this.pressedKeys.has('KeyW') || this.pressedKeys.has('ArrowUp')) {
+          fwdInput += 1;
+        }
+        if (this.pressedKeys.has('KeyS') || this.pressedKeys.has('ArrowDown')) {
+          fwdInput -= 1;
+        }
+        if (this.pressedKeys.has('KeyA') || this.pressedKeys.has('ArrowLeft')) {
+          turnInput += 1;
+        }
+        if (this.pressedKeys.has('KeyD') || this.pressedKeys.has('ArrowRight')) {
+          turnInput -= 1;
+        }
+        if (
+          this.pressedKeys.has('ShiftLeft') ||
+          this.pressedKeys.has('ShiftRight')
+        ) {
+          boostInput = true;
+        }
+
+        fwdInput = THREE.MathUtils.clamp(fwdInput, -1, 1);
+        turnInput = THREE.MathUtils.clamp(turnInput, -1, 1);
+
+        const maxAngularSpeed = boostInput ? 0.88 : 0.56;
+        const targetSpeed = fwdInput * maxAngularSpeed;
+        entity.speed = THREE.MathUtils.lerp(
+          entity.speed,
+          targetSpeed,
+          1.0 - Math.exp(-dt * 10.0),
+        );
+        entity.boostActive = boostInput && Math.abs(entity.speed) > 0.08;
+
+        const turnDirection = entity.speed < -0.05 ? -1 : 1;
+        entity.yaw += turnInput * turnDirection * 2.5 * dt;
+
+        if (Math.abs(entity.speed) > 0.008) {
+          const prevDir = entity.dir.clone();
+          const alignQuat = new THREE.Quaternion().setFromUnitVectors(
+            UP_VEC,
+            entity.dir,
+          );
+          const yawQuat = new THREE.Quaternion().setFromAxisAngle(
+            UP_VEC,
+            entity.yaw,
+          );
+          const fwdTangent = new THREE.Vector3(0, 0, 1)
+            .applyQuaternion(alignQuat)
+            .applyQuaternion(yawQuat)
+            .normalize();
+
+          const rotAxis = new THREE.Vector3()
+            .crossVectors(entity.dir, fwdTangent)
+            .normalize();
+          if (rotAxis.lengthSq() > 1e-6) {
+            const arcAngle = entity.speed * dt;
+            const qStep = new THREE.Quaternion().setFromAxisAngle(
+              rotAxis,
+              arcAngle,
+            );
+            entity.dir.applyQuaternion(qStep).normalize();
+            fwdTangent.applyQuaternion(qStep).normalize();
+
+            const nextAlignInv = new THREE.Quaternion()
+              .setFromUnitVectors(UP_VEC, entity.dir)
+              .invert();
+            const localFwd = fwdTangent.applyQuaternion(nextAlignInv);
+            entity.yaw = Math.atan2(localFwd.x, localFwd.z);
+          }
+
+          // Keep Snow Plow safely on land / shallow shores / bridges
+          const nextSurf = this.terrain.getSurfacePointAndNormal(entity.dir);
+          if (nextSurf.radius < this.terrain.seaLevel - 0.012) {
+            entity.dir.copy(prevDir);
+            entity.speed *= -0.35;
+          }
+        }
+
+        if (
+          Math.abs(entity.speed) > 0.02 ||
+          Math.abs(turnInput) > 0.05
+        ) {
+          this.onLocalPlowMove?.(
+            [
+              Number(entity.dir.x.toFixed(5)),
+              Number(entity.dir.y.toFixed(5)),
+              Number(entity.dir.z.toFixed(5)),
+            ],
+            Number(entity.yaw.toFixed(4)),
+            Number(Math.abs(entity.speed).toFixed(3)),
+            entity.plowActive,
+            entity.boostActive,
+            Math.round(entity.cargoMass),
+            entity.cargoType,
+          );
+        }
+
+        if (
+          this.followSelfPlow &&
+          !this.isPointerDown &&
+          this.focusedPlanetId === null
+        ) {
+          const desiredCamSide = this.camCurrentPos
+            .clone()
+            .sub(this.camCurrentLook)
+            .normalize();
+          const curWorldDir = entity.dir
+            .clone()
+            .applyQuaternion(this.planetRoot.quaternion)
+            .normalize();
+          const corrQuat = new THREE.Quaternion().setFromUnitVectors(
+            curWorldDir,
+            desiredCamSide,
+          );
+          const targetRootQuat = corrQuat
+            .multiply(this.planetRoot.quaternion)
+            .normalize();
+          this.planetRoot.quaternion
+            .slerp(targetRootQuat, 1.0 - Math.exp(-dt * 4.2))
+            .normalize();
+        }
+      } else if (!isSelf) {
+        entity.dir.lerp(entity.targetDir, 1.0 - Math.exp(-dt * 12.0)).normalize();
+        let diff = entity.targetYaw - entity.yaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        entity.yaw += diff * (1.0 - Math.exp(-dt * 12.0));
+      }
+
+      // 3. Orient rig on faceted surface & animate moving parts
+      const surf = this.terrain.getSurfacePointAndNormal(entity.dir);
+      const speedMag = Math.abs(entity.speed);
+      const bob =
+        speedMag > 0.03
+          ? Math.abs(Math.sin(elapsed * 18.0 + entity.bouncePhase)) * 0.0014
+          : Math.sin(elapsed * 2.5 + entity.bouncePhase) * 0.0004;
+
+      this.orientObjectOnSurface(
+        entity.mesh,
+        entity.dir,
+        entity.yaw,
+        0.001 + bob,
+        surf.isWater,
+      );
+
+      // Rotate wheels / treads
+      entity.wheelAngle += entity.speed * dt * 28.0;
+      for (const w of entity.wheels) {
+        w.rotation.x = entity.wheelAngle;
+      }
+      if (entity.brushRoller) {
+        entity.brushRoller.rotation.x -=
+          dt * (entity.plowActive ? 10.0 + speedMag * 18.0 : 1.5);
+      }
+
+      // Raise / lower front snow plow blade smoothly
+      const targetBladeY = entity.plowActive ? 0.0068 : 0.0145;
+      const targetBladeTilt = entity.plowActive ? 0.06 : -0.28;
+      entity.bladePivot.position.y = THREE.MathUtils.lerp(
+        entity.bladePivot.position.y,
+        targetBladeY,
+        1.0 - Math.exp(-dt * 14.0),
+      );
+      entity.bladePivot.rotation.x = THREE.MathUtils.lerp(
+        entity.bladePivot.rotation.x,
+        targetBladeTilt,
+        1.0 - Math.exp(-dt * 14.0),
+      );
+
+      // Amber roof beacon & cozy scarf flutter & headlight glow
+      entity.beaconPivot.rotation.y += dt * (entity.plowActive ? 6.2 : 1.8);
+      entity.scarfTail.rotation.y =
+        Math.sin(elapsed * (6.0 + speedMag * 14.0) + entity.bouncePhase) * 0.35;
+      entity.scarfTail.rotation.x = -0.15 - speedMag * 0.45;
+      for (const mat of entity.headlightMats) {
+        mat.emissiveIntensity = lampBoost;
+      }
+
+      // Plow Snow OR Mow Grass & Trees -> Grow rolling ball behind the truck's back
+      if (entity.plowActive && speedMag > 0.04) {
+        const hasSnow = this.terrain.hasSnowAtDirection(entity.dir);
+        if (hasSnow) {
+          this.terrain.clearSnowAtDirection(entity.dir, 0.13);
+          if (isSelf) {
+            entity.cargoType = 'snow';
+            entity.cargoMass = Math.min(
+              100,
+              entity.cargoMass + dt * (entity.boostActive ? 34 : 24),
+            );
+          }
+          entity.snowTrailTimer += dt;
+          if (entity.snowTrailTimer > 0.11) {
+            entity.snowTrailTimer = 0;
+            this.emitSparklesAtDir(entity.dir, '#f4fbff');
+          }
+        } else {
+          const mowedGrass = this.terrain.mowGrassAtDirection(entity.dir, 0.13);
+          let harvestedFlora = false;
+          for (const obj of this.placedObjects) {
+            if (
+              obj.type !== 'oak' &&
+              obj.type !== 'pine' &&
+              obj.type !== 'palm' &&
+              obj.type !== 'flower'
+            ) {
+              continue;
+            }
+            if (obj.dir.distanceTo(entity.dir) < 0.068 && obj.growth > 0.35) {
+              const lastHarvest = this.floraHarvestCooldowns.get(obj) ?? 0;
+              if (now - lastHarvest > 10000) {
+                this.floraHarvestCooldowns.set(obj, now);
+                obj.growth = 0.07;
+                harvestedFlora = true;
+                this.emitSparklesAtDir(
+                  obj.dir,
+                  obj.type === 'flower' ? '#ffb8d1' : '#8fd458',
+                );
+              }
+            }
+          }
+
+          if (isSelf) {
+            entity.cargoType = 'grass';
+            const gainRate = harvestedFlora ? 36 : mowedGrass ? 24 : !surf.isWater ? 10 : 0;
+            entity.cargoMass = Math.min(100, entity.cargoMass + dt * gainRate);
+          }
+
+          entity.snowTrailTimer += dt;
+          if (entity.snowTrailTimer > 0.11) {
+            entity.snowTrailTimer = 0;
+            this.emitSparklesAtDir(entity.dir, '#95d65c');
+          }
+        }
+      }
+
+      if (isSelf) {
+        const roundedMass = Math.round(entity.cargoMass);
+        if (
+          Math.abs(roundedMass - this.lastReportedCargoMass) >= 2 ||
+          entity.cargoType !== this.lastReportedCargoType ||
+          (roundedMass === 100 && this.lastReportedCargoMass !== 100)
+        ) {
+          this.lastReportedCargoMass = roundedMass;
+          this.lastReportedCargoType = entity.cargoType;
+          this.onLocalCargoChange?.(roundedMass, entity.cargoType);
+        }
+
+        // Ramming collision against Frost Titan Boss
+        if (
+          this.bossEntity &&
+          this.bossEntity.state.active &&
+          speedMag > 0.12 &&
+          now - this.lastRamAt > 1100
+        ) {
+          const distToBoss = entity.dir.distanceTo(this.bossEntity.dir);
+          if (distToBoss < 0.14) {
+            this.lastRamAt = now;
+            this.onLocalBossAttack?.(
+              'ram',
+              Math.round(entity.cargoMass),
+              entity.cargoType,
+              [
+                Number(entity.dir.x.toFixed(5)),
+                Number(entity.dir.y.toFixed(5)),
+                Number(entity.dir.z.toFixed(5)),
+              ],
+            );
+          }
+        }
+      }
+
+      // Animate growing rolling snowball / grassball behind the back (-Z)
+      if (entity.cargoMass <= 1.0) {
+        entity.cargoBallPivot.visible = false;
+        entity.cargoVisualScale = 0.28;
+      } else {
+        entity.cargoBallPivot.visible = true;
+        const normMass = THREE.MathUtils.clamp(entity.cargoMass / 100, 0, 1);
+        const targetScale = 0.28 + normMass * 1.45;
+        entity.cargoVisualScale = THREE.MathUtils.lerp(
+          entity.cargoVisualScale,
+          targetScale,
+          1.0 - Math.exp(-dt * 12.0),
+        );
+        entity.cargoBallPivot.scale.setScalar(entity.cargoVisualScale);
+        entity.cargoBallPivot.position.set(
+          0,
+          0.011 + entity.cargoVisualScale * 0.011,
+          -0.02 - entity.cargoVisualScale * 0.012,
+        );
+        entity.cargoBallMesh.rotation.x += entity.speed * dt * 24.0;
+        entity.cargoFlecksMesh.rotation.x = entity.cargoBallMesh.rotation.x;
+
+        const isGrass = entity.cargoType === 'grass';
+        const targetBallCol = new THREE.Color(isGrass ? '#6eb84b' : '#f7fbff');
+        const targetBallEm = new THREE.Color(isGrass ? '#3f7d24' : '#c7e4ff');
+        const targetFleckCol = new THREE.Color(isGrass ? '#a8de68' : '#ffffff');
+        entity.cargoBallMat.color.lerp(targetBallCol, 1.0 - Math.exp(-dt * 8.0));
+        entity.cargoBallMat.emissive.lerp(targetBallEm, 1.0 - Math.exp(-dt * 8.0));
+        entity.cargoFlecksMat.color.lerp(targetFleckCol, 1.0 - Math.exp(-dt * 8.0));
+      }
+
+      // Expire floating emote bubble
+      if (entity.emote && entity.emoteUntil > 0 && now >= entity.emoteUntil) {
+        entity.setEmote(null, 0);
+      } else if (entity.emoteSprite.visible) {
+        entity.emoteSprite.position.y =
+          0.105 + Math.sin(elapsed * 5.0 + entity.bouncePhase) * 0.004;
+      }
+    }
+
+    // 4. Animate Frost Titan Boss
+    if (this.bossEntity) {
+      const boss = this.bossEntity;
+      if (boss.state.active) {
+        boss.mesh.visible = true;
+        boss.dir.lerp(boss.targetDir, 1.0 - Math.exp(-dt * 5.5)).normalize();
+        let bDiff = boss.targetYaw - boss.yaw;
+        while (bDiff > Math.PI) bDiff -= Math.PI * 2;
+        while (bDiff < -Math.PI) bDiff += Math.PI * 2;
+        boss.yaw += bDiff * (1.0 - Math.exp(-dt * 5.5));
+
+        const speedScale = boss.state.phase === 'enraged' ? 1.55 : 1.0;
+        boss.walkPhase += dt * 4.4 * speedScale;
+        const stompBob = Math.abs(Math.sin(boss.walkPhase)) * 0.005;
+
+        const bSurf = this.terrain.getSurfacePointAndNormal(boss.dir);
+        this.orientObjectOnSurface(
+          boss.mesh,
+          boss.dir,
+          boss.yaw,
+          0.002 + stompBob,
+          bSurf.isWater,
+        );
+
+        boss.leftArm.rotation.x = Math.sin(boss.walkPhase) * 0.42;
+        boss.rightArm.rotation.x = -Math.sin(boss.walkPhase) * 0.42;
+        boss.auraRing.rotation.z += dt * 1.1;
+        const ringPulse = 1.0 + Math.sin(elapsed * 4.5) * 0.1;
+        boss.auraRing.scale.setScalar(ringPulse);
+
+        if (boss.hitFlashTimer > 0) {
+          boss.hitFlashTimer = Math.max(0, boss.hitFlashTimer - dt);
+          boss.coreMat.emissiveIntensity = 2.6;
+          boss.bodyGroup.rotation.z =
+            Math.sin(elapsed * 48.0) * 0.12 * (boss.hitFlashTimer / 0.28);
+        } else {
+          boss.coreMat.emissiveIntensity =
+            boss.state.phase === 'enraged' ? 1.55 : 1.0;
+          boss.bodyGroup.rotation.z = 0;
+        }
+      } else {
+        boss.mesh.visible = false;
+      }
+    }
+
+    // 5. Animate flying snowball/grassball projectiles against Boss
+    for (let i = this.cargoProjectiles.length - 1; i >= 0; i--) {
+      const proj = this.cargoProjectiles[i];
+      proj.age += dt;
+      const t = Math.min(1, proj.age / proj.duration);
+      const currDir = proj.fromDir
+        .clone()
+        .lerp(proj.toDir, t)
+        .normalize();
+      const arcAltitude = Math.sin(t * Math.PI) * 0.24;
+      const surf = this.terrain.getSurfacePointAndNormal(currDir);
+      const pos = currDir.clone().multiplyScalar(surf.radius + 0.03 + arcAltitude);
+      proj.mesh.position.copy(pos);
+      proj.mesh.rotation.x += dt * 16.0;
+      proj.mesh.rotation.y += dt * 12.0;
+
+      if (t >= 1) {
+        this.emitSparklesAtDir(
+          proj.toDir,
+          proj.cargoType === 'grass' ? '#9be36b' : '#7ee8ff',
+        );
+        this.snowPlowGroup.remove(proj.mesh);
+        disposeHierarchy(proj.mesh);
+        this.cargoProjectiles.splice(i, 1);
+      }
+    }
+  }
+
   public dispose() {
     if (this.animFrameId !== null) {
       cancelAnimationFrame(this.animFrameId);
     }
+    this.clearMultiplayerEntities();
     for (const sp of this.spacePlanets) {
       disposeHierarchy(sp.rootGroup);
     }

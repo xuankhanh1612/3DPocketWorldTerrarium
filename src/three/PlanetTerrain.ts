@@ -17,6 +17,7 @@ export interface FacetInfo {
   normal: THREE.Vector3;
   moisture: number;
   snowCover: number;
+  mowCover: number;
   noiseSeed: number;
 }
 
@@ -44,6 +45,10 @@ export interface PlanetTerrainHandles {
   ) => boolean;
   applyRainAtDirection: (dir: THREE.Vector3, dt: number) => void;
   applySnowAtDirection: (dir: THREE.Vector3, dt: number) => void;
+  hasSnowAtDirection: (dir: THREE.Vector3) => boolean;
+  clearSnowAtDirection: (dir: THREE.Vector3, radius?: number) => boolean;
+  mowGrassAtDirection: (dir: THREE.Vector3, radius?: number) => boolean;
+  dustPlanetWithSnow: (amount?: number) => void;
   setThemePalette: (palette: TerrainThemePalette) => void;
   update: (elapsedTime: number, dt: number, nightFactor: number) => void;
 }
@@ -189,6 +194,7 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
       normal: centerDir.clone(),
       moisture: 0,
       snowCover: 0,
+      mowCover: 0,
       noiseSeed: seed,
     });
   }
@@ -281,19 +287,23 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
         tempColor.multiplyScalar(darken);
       }
 
-      const effectiveSnow = Math.max(
-        facet.snowCover,
+      const baseSnow =
         baseSnowCover > 0.01
           ? THREE.MathUtils.clamp(
               baseSnowCover * (0.72 + facet.noiseSeed * 0.45),
               0,
               1,
             )
-          : 0,
+          : 0;
+      const effectiveSnow = Math.max(
+        0,
+        Math.max(facet.snowCover, baseSnow) - facet.mowCover * 0.88,
       );
       if (effectiveSnow > 0.001 && avgR >= seaLevel) {
         const snowTarget = facet.noiseSeed > 0.45 ? colSnow : colSnowShade;
         tempColor.lerp(snowTarget, Math.min(1.0, effectiveSnow * 0.92));
+      } else if (facet.mowCover > 0.01 && avgR >= seaLevel + 0.015) {
+        tempColor.offsetHSL(0.015, -0.06 * facet.mowCover, 0.08 * facet.mowCover);
       }
 
       const baseIdx = f * 3;
@@ -548,6 +558,95 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
     }
   };
 
+  const hasSnowAtDirection = (dir: THREE.Vector3): boolean => {
+    const normDir = dir.clone().normalize();
+    let bestDot = -2;
+    let bestFacet = facets[0];
+    for (let f = 0; f < facets.length; f++) {
+      const dot = normDir.dot(facets[f].centerDir);
+      if (dot > bestDot) {
+        bestDot = dot;
+        bestFacet = facets[f];
+      }
+    }
+    const baseSnow =
+      baseSnowCover > 0.01
+        ? THREE.MathUtils.clamp(
+            baseSnowCover * (0.72 + bestFacet.noiseSeed * 0.45),
+            0,
+            1,
+          )
+        : 0;
+    const effective = Math.max(
+      0,
+      Math.max(bestFacet.snowCover, baseSnow) - bestFacet.mowCover * 0.88,
+    );
+    return effective > 0.14;
+  };
+
+  const clearSnowAtDirection = (dir: THREE.Vector3, radius = 0.14): boolean => {
+    const normDir = dir.clone().normalize();
+    let clearedAny = false;
+    for (let f = 0; f < facets.length; f++) {
+      const facet = facets[f];
+      const dist = facet.centerDir.distanceTo(normDir);
+      if (dist < radius) {
+        const intensity = 1.0 - dist / radius;
+        const localBase = baseSnowCover * (0.72 + facet.noiseSeed * 0.45);
+        if (facet.snowCover > 0.05 || localBase > 0.15) {
+          facet.snowCover = Math.max(0, facet.snowCover - intensity * 0.85);
+          facet.mowCover = Math.min(1.0, Math.max(facet.mowCover, intensity * 0.92));
+          moistureDirty = true;
+          clearedAny = true;
+        }
+      }
+    }
+    return clearedAny;
+  };
+
+  const mowGrassAtDirection = (dir: THREE.Vector3, radius = 0.13): boolean => {
+    const normDir = dir.clone().normalize();
+    let mowedAny = false;
+    for (let f = 0; f < facets.length; f++) {
+      const facet = facets[f];
+      const dist = facet.centerDir.distanceTo(normDir);
+      if (dist < radius) {
+        const r0 = uniqueVertices[facet.v0].radius;
+        const r1 = uniqueVertices[facet.v1].radius;
+        const r2 = uniqueVertices[facet.v2].radius;
+        const avgR = (r0 + r1 + r2) / 3;
+        if (avgR >= seaLevel + 0.014 && avgR <= 0.82) {
+          const intensity = 1.0 - dist / radius;
+          if (facet.mowCover < 0.72) {
+            mowedAny = true;
+          }
+          facet.mowCover = Math.min(1.0, facet.mowCover + intensity * 0.65);
+          moistureDirty = true;
+        }
+      }
+    }
+    return mowedAny;
+  };
+
+  const dustPlanetWithSnow = (amount = 0.85) => {
+    for (let f = 0; f < facets.length; f++) {
+      const facet = facets[f];
+      const avgR =
+        (uniqueVertices[facet.v0].radius +
+          uniqueVertices[facet.v1].radius +
+          uniqueVertices[facet.v2].radius) /
+        3;
+      if (avgR >= seaLevel) {
+        facet.mowCover = 0;
+        facet.snowCover = Math.min(
+          1.0,
+          Math.max(facet.snowCover, amount * (0.75 + facet.noiseSeed * 0.25)),
+        );
+      }
+    }
+    moistureDirty = true;
+  };
+
   const update = (elapsedTime: number, dt: number, _nightFactor: number) => {
     for (let i = 0; i < waterCount; i++) {
       const d = waterDirs[i];
@@ -578,6 +677,10 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
       }
       if (facets[f].snowCover > 0) {
         facets[f].snowCover = Math.max(0, facets[f].snowCover - dt * 0.055);
+        anyWetOrSnow = true;
+      }
+      if (facets[f].mowCover > 0) {
+        facets[f].mowCover = Math.max(0, facets[f].mowCover - dt * 0.07);
         anyWetOrSnow = true;
       }
     }
@@ -632,6 +735,10 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
     sculptAtDirection,
     applyRainAtDirection,
     applySnowAtDirection,
+    hasSnowAtDirection,
+    clearSnowAtDirection,
+    mowGrassAtDirection,
+    dustPlanetWithSnow,
     setThemePalette,
     update,
   };

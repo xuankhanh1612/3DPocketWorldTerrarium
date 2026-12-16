@@ -14,6 +14,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  Snowflake,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -44,6 +45,9 @@ interface WorldNavigationDockProps {
   onOpenThemes: () => void;
   onOpenCoordinates: () => void;
   coordinatesOpen?: boolean;
+  onOpenMultiplayer: () => void;
+  multiplayerOpen?: boolean;
+  multiplayerCount?: number;
 }
 
 interface HoldButtonProps {
@@ -166,6 +170,9 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
   onOpenThemes,
   onOpenCoordinates,
   coordinatesOpen = false,
+  onOpenMultiplayer,
+  multiplayerOpen = false,
+  multiplayerCount = 0,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [anglesOpen, setAnglesOpen] = useState(false);
@@ -622,6 +629,31 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
               {worldState.spacePlanets.length > 0
                 ? ` (${worldState.spacePlanets.length})`
                 : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAnglesOpen(false);
+              onOpenMultiplayer();
+            }}
+            aria-pressed={multiplayerOpen}
+            title="Chơi xe ủi tuyết đa người chơi (3D Cozy Snow Plow)"
+            aria-label="Mở chế độ đa người chơi Cozy Snow Plow"
+            className={`h-8 px-2.5 flex items-center gap-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              multiplayerOpen
+                ? 'bg-[#264669] border-[#1d3550] text-[#f2f7fc]'
+                : 'bg-[#f3ede2] border-[#e2d7c5] text-[#382f27] hover:bg-[#e8decb]'
+            }`}
+          >
+            <Snowflake
+              className={`w-3.5 h-3.5 shrink-0 ${
+                multiplayerOpen ? 'text-[#a8d8ff]' : 'text-[#2863a8]'
+              }`}
+            />
+            <span className="font-mono-tabular">
+              Plow{multiplayerCount > 0 ? ` (${multiplayerCount})` : ''}
             </span>
           </button>
         </div>

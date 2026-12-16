@@ -24,6 +24,7 @@ import {
   Rainbow,
   Sailboat,
   SlidersHorizontal,
+  Snowflake,
   Sparkles,
   Sprout,
   Sun,
@@ -39,7 +40,17 @@ import { PocketWorldController } from './three/PocketWorldScene';
 import { WorldNavigationDock } from './components/WorldNavigationDock';
 import { ThemeBrowserModal } from './components/ThemeBrowserModal';
 import { SpaceCoordinatePanel } from './components/SpaceCoordinatePanel';
+import {
+  MultiplayerPlowPanel,
+  SnowPlowDrivingOverlay,
+} from './components/MultiplayerPlowPanel';
+import { SnowPlowMultiplayerClient } from './services/multiplayerClient';
 import { WORLD_THEMES, WorldThemeId } from './types/themes';
+import {
+  MultiplayerClientState,
+  PlowEmoteType,
+  SnowPlowCharacterId,
+} from './types/multiplayer';
 import {
   CameraViewId,
   SpacePlanetConfig,
@@ -181,11 +192,44 @@ export default function App() {
     },
   });
 
+  const [initialRoomFromUrl] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const params = new URLSearchParams(window.location.search);
+    return (params.get('room') || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '')
+      .slice(0, 24);
+  });
+
   const [isEditingName, setIsEditingName] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [themesOpen, setThemesOpen] = useState(false);
   const [coordinatesOpen, setCoordinatesOpen] = useState(false);
+  const [multiplayerOpen, setMultiplayerOpen] = useState(
+    Boolean(initialRoomFromUrl),
+  );
+  const [multiplayerState, setMultiplayerState] =
+    useState<MultiplayerClientState>(() => ({
+      status: 'disconnected',
+      roomId: initialRoomFromUrl || 'meadow-1',
+      selfId: null,
+      players: [],
+      snowNodes: [],
+      boss: null,
+      chat: [],
+      drivingEnabled: true,
+      followSelf: false,
+      localPlowActive: true,
+      localCargoMass: 0,
+      localCargoType: 'snow',
+      localCharacterId: 'red_plow',
+      localPlayerName: 'Bác Tài Tuyết',
+      bossBanner: null,
+      error: null,
+    }));
+  const multiplayerClientRef = useRef<SnowPlowMultiplayerClient | null>(null);
   const [hoverCoord, setHoverCoord] = useState<{
     x: number;
     y: number;
@@ -278,6 +322,181 @@ export default function App() {
       },
     );
 
+    const mpClient = new SnowPlowMultiplayerClient({
+      onStatusChange: (status, error = null) => {
+        setMultiplayerState((prev) => ({
+          ...prev,
+          status,
+          error,
+        }));
+      },
+      onInit: ({ roomId, selfId, players, snowNodes, boss, chat }) => {
+        setMultiplayerState((prev) => {
+          controller.setMultiplayerDrivingEnabled(prev.drivingEnabled);
+          controller.setMultiplayerFollowSelf(prev.followSelf);
+          controller.syncMultiplayerRoom(selfId, players, snowNodes, boss);
+          const selfPlayer = players.find((p) => p.id === selfId);
+          return {
+            ...prev,
+            roomId,
+            selfId,
+            players,
+            snowNodes,
+            boss,
+            localCargoMass: selfPlayer?.cargoMass ?? 0,
+            localCargoType: selfPlayer?.cargoType ?? 'snow',
+            chat,
+            error: null,
+          };
+        });
+      },
+      onPlayerJoined: (player) => {
+        controller.upsertMultiplayerPlayer(player);
+        setMultiplayerState((prev) => {
+          if (prev.players.some((p) => p.id === player.id)) {
+            return {
+              ...prev,
+              players: prev.players.map((p) =>
+                p.id === player.id ? player : p,
+              ),
+            };
+          }
+          return { ...prev, players: [...prev.players, player] };
+        });
+      },
+      onPlayerUpdated: (player) => {
+        controller.upsertMultiplayerPlayer(player);
+        setMultiplayerState((prev) => ({
+          ...prev,
+          players: prev.players.some((p) => p.id === player.id)
+            ? prev.players.map((p) => (p.id === player.id ? player : p))
+            : [...prev.players, player],
+        }));
+      },
+      onPlayerLeft: (playerId) => {
+        controller.removeMultiplayerPlayer(playerId);
+        setMultiplayerState((prev) => ({
+          ...prev,
+          players: prev.players.filter((p) => p.id !== playerId),
+        }));
+      },
+      onPlayerEmote: (playerId, emote, emoteUntil) => {
+        controller.applyMultiplayerEmote(playerId, emote, emoteUntil);
+      },
+      onSnowCollected: (nodeId, playerId, snowCleared, respawnAt) => {
+        controller.applySnowCollected(nodeId, playerId, snowCleared);
+        setMultiplayerState((prev) => ({
+          ...prev,
+          snowNodes: prev.snowNodes.map((n) =>
+            n.id === nodeId ? { ...n, active: false, respawnAt } : n,
+          ),
+          players: prev.players.map((p) =>
+            p.id === playerId ? { ...p, snowCleared } : p,
+          ),
+        }));
+      },
+      onSnowRespawned: (nodes) => {
+        controller.applySnowRespawned(nodes);
+        const byId = new Map(nodes.map((n) => [n.id, n]));
+        setMultiplayerState((prev) => ({
+          ...prev,
+          snowNodes: prev.snowNodes.map((n) => byId.get(n.id) ?? n),
+        }));
+      },
+      onBossUpdated: (boss) => {
+        controller.applyBossUpdated(boss);
+        setMultiplayerState((prev) => ({
+          ...prev,
+          boss,
+        }));
+      },
+      onBossHit: (data) => {
+        controller.applyBossHit(data);
+        setMultiplayerState((prev) => ({
+          ...prev,
+          boss: data.boss,
+          localCargoMass:
+            data.attackerId === prev.selfId
+              ? data.attackerCargoMass
+              : prev.localCargoMass,
+          players: prev.players.map((p) =>
+            p.id === data.attackerId
+              ? {
+                  ...p,
+                  snowCleared: data.attackerSnowCleared,
+                  cargoMass: data.attackerCargoMass,
+                }
+              : p,
+          ),
+        }));
+      },
+      onBossDefeated: (data) => {
+        controller.applyBossDefeated(
+          data.boss,
+          data.killerId,
+          data.killerSnowCleared,
+        );
+        setMultiplayerState((prev) => ({
+          ...prev,
+          boss: data.boss,
+          bossBanner: `🏆 ${data.killerName} đã hạ gục Vua Băng Giá! +200❄`,
+          players: prev.players.map((p) =>
+            p.id === data.killerId
+              ? {
+                  ...p,
+                  bossKills: data.killerBossKills,
+                  snowCleared: data.killerSnowCleared,
+                }
+              : p,
+          ),
+        }));
+      },
+      onChatMessage: (message) => {
+        setMultiplayerState((prev) => {
+          if (prev.chat.some((m) => m.id === message.id)) return prev;
+          return {
+            ...prev,
+            chat: [...prev.chat.slice(-39), message],
+          };
+        });
+      },
+    });
+    multiplayerClientRef.current = mpClient;
+
+    controller.setMultiplayerCallbacks(
+      (dir, yaw, speed, plowActive, boostActive, cargoMass, cargoType) => {
+        mpClient.sendMove(
+          dir,
+          yaw,
+          speed,
+          plowActive,
+          boostActive,
+          cargoMass,
+          cargoType,
+        );
+      },
+      (plowActive) => {
+        setMultiplayerState((prev) => ({
+          ...prev,
+          localPlowActive: plowActive,
+        }));
+      },
+      (mode, cargoMass, cargoType, originDir) => {
+        mpClient.sendAttackBoss(mode, cargoMass, cargoType, originDir);
+      },
+      (cargoMass, cargoType) => {
+        setMultiplayerState((prev) => ({
+          ...prev,
+          localCargoMass: cargoMass,
+          localCargoType: cargoType,
+        }));
+      },
+    );
+
+    if (initialRoomFromUrl) {
+      mpClient.connect(initialRoomFromUrl, 'Bác Tài Tuyết', 'red_plow');
+    }
+
     const canvas = container.querySelector('canvas');
     const onContextLost = (e: Event) => {
       e.preventDefault();
@@ -297,10 +516,20 @@ export default function App() {
         canvas.removeEventListener('webglcontextlost', onContextLost);
         canvas.removeEventListener('webglcontextrestored', onContextRestored);
       }
+      mpClient.disconnect();
+      multiplayerClientRef.current = null;
       controller.dispose();
       controllerRef.current = null;
     };
-  }, []);
+  }, [initialRoomFromUrl]);
+
+  useEffect(() => {
+    if (!multiplayerState.bossBanner) return;
+    const timer = window.setTimeout(() => {
+      setMultiplayerState((prev) => ({ ...prev, bossBanner: null }));
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [multiplayerState.bossBanner]);
 
   useEffect(() => {
     if (!filtersOpen && !sidebarTooltip) return;
@@ -340,6 +569,7 @@ export default function App() {
     setFiltersOpen(false);
     setThemesOpen(false);
     setCoordinatesOpen(false);
+    setMultiplayerOpen(false);
     if (worldState.tourActive) {
       controllerRef.current?.stopTour();
     } else {
@@ -354,6 +584,7 @@ export default function App() {
   const handleOpenCoordinates = () => {
     setFiltersOpen(false);
     setThemesOpen(false);
+    setMultiplayerOpen(false);
     setCoordinatesOpen((prev) => {
       const next = !prev;
       if (next && !worldState.showCoordinateAxes) {
@@ -361,6 +592,108 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  const handleConnectMultiplayer = (
+    roomId: string,
+    name: string,
+    characterId: SnowPlowCharacterId,
+  ) => {
+    const cleanRoom =
+      roomId
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '')
+        .slice(0, 24) || 'meadow-1';
+    const cleanName = name.trim() || 'Bác Tài Tuyết';
+    if (typeof window !== 'undefined') {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set('room', cleanRoom);
+      window.history.replaceState(null, '', nextUrl.toString());
+    }
+    setMultiplayerState((prev) => ({
+      ...prev,
+      roomId: cleanRoom,
+      localPlayerName: cleanName,
+      localCharacterId: characterId,
+    }));
+    multiplayerClientRef.current?.connect(cleanRoom, cleanName, characterId);
+  };
+
+  const handleOpenMultiplayer = () => {
+    setFiltersOpen(false);
+    setThemesOpen(false);
+    setCoordinatesOpen(false);
+    setMultiplayerOpen((prev) => {
+      const next = !prev;
+      if (next && multiplayerState.status === 'disconnected') {
+        handleConnectMultiplayer(
+          multiplayerState.roomId,
+          multiplayerState.localPlayerName,
+          multiplayerState.localCharacterId,
+        );
+      }
+      return next;
+    });
+  };
+
+  const handleDisconnectMultiplayer = () => {
+    multiplayerClientRef.current?.disconnect();
+    controllerRef.current?.clearMultiplayerEntities();
+    setMultiplayerState((prev) => ({
+      ...prev,
+      status: 'disconnected',
+      selfId: null,
+      players: [],
+      snowNodes: [],
+      boss: null,
+      localCargoMass: 0,
+      bossBanner: null,
+      chat: [],
+    }));
+  };
+
+  const handleChangeMultiplayerProfile = (
+    name: string,
+    characterId: SnowPlowCharacterId,
+  ) => {
+    setMultiplayerState((prev) => ({
+      ...prev,
+      localPlayerName: name,
+      localCharacterId: characterId,
+    }));
+    if (multiplayerState.status === 'connected') {
+      multiplayerClientRef.current?.updateProfile(name, characterId);
+    }
+  };
+
+  const handleToggleDriving = (enabled: boolean) => {
+    setMultiplayerState((prev) => ({
+      ...prev,
+      drivingEnabled: enabled,
+    }));
+    controllerRef.current?.setMultiplayerDrivingEnabled(enabled);
+  };
+
+  const handleToggleFollowSelf = (enabled: boolean) => {
+    setMultiplayerState((prev) => ({
+      ...prev,
+      followSelf: enabled,
+    }));
+    controllerRef.current?.setMultiplayerFollowSelf(enabled);
+  };
+
+  const handleTogglePlowBlade = (active: boolean) => {
+    setMultiplayerState((prev) => ({
+      ...prev,
+      localPlowActive: active,
+    }));
+    controllerRef.current?.setLocalPlowActive(active);
+  };
+
+  const handleDustSnow = () => {
+    controllerRef.current?.dustPlanetWithSnow();
+    multiplayerClientRef.current?.sendResetSnow();
   };
 
   const handleTogglePlacementMode = (enabled: boolean, heightY?: number) => {
@@ -519,10 +852,14 @@ export default function App() {
             onOpenThemes={() => {
               setFiltersOpen(false);
               setCoordinatesOpen(false);
+              setMultiplayerOpen(false);
               setThemesOpen(true);
             }}
             onOpenCoordinates={handleOpenCoordinates}
             coordinatesOpen={coordinatesOpen}
+            onOpenMultiplayer={handleOpenMultiplayer}
+            multiplayerOpen={multiplayerOpen}
+            multiplayerCount={multiplayerState.players.length}
           />
         )}
 
@@ -558,6 +895,78 @@ export default function App() {
             }
             onCreateSampleConstellation={handleCreateSampleConstellation}
           />
+        )}
+
+        {/* Boss Defeated Celebration Banner */}
+        {!worldState.tourActive && !webglLost && multiplayerState.bossBanner && (
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-24px)] px-4 py-2 rounded-xl bg-[#eef4fb] border border-[#93c5fd] text-[#1e3a8a] shadow-xl text-xs font-semibold text-center">
+            {multiplayerState.bossBanner}
+          </div>
+        )}
+
+        {/* Cozy Snow Plow Multiplayer Panel & On-Screen Driving Pad */}
+        {!worldState.tourActive && !webglLost && (
+          <>
+            <MultiplayerPlowPanel
+              isOpen={multiplayerOpen}
+              state={multiplayerState}
+              onClose={() => setMultiplayerOpen(false)}
+              onConnect={handleConnectMultiplayer}
+              onDisconnect={handleDisconnectMultiplayer}
+              onChangeProfile={handleChangeMultiplayerProfile}
+              onToggleDriving={handleToggleDriving}
+              onToggleFollowSelf={handleToggleFollowSelf}
+              onTogglePlowBlade={handleTogglePlowBlade}
+              onSendEmote={(emote: PlowEmoteType) =>
+                multiplayerClientRef.current?.sendEmote(emote)
+              }
+              onDustSnow={handleDustSnow}
+              onFocusPlayer={(playerId) =>
+                controllerRef.current?.focusMultiplayerPlayer(playerId)
+              }
+              onFocusBoss={() => controllerRef.current?.focusBoss()}
+              onThrowCargoAtBoss={() =>
+                controllerRef.current?.triggerLaunchCargoAtBoss()
+              }
+              onSpawnBoss={() => multiplayerClientRef.current?.sendSpawnBoss()}
+              onSendChat={(text) =>
+                multiplayerClientRef.current?.sendChat(text)
+              }
+            />
+            <SnowPlowDrivingOverlay
+              visible={
+                multiplayerState.status === 'connected' &&
+                multiplayerState.drivingEnabled &&
+                !coordinatesOpen
+              }
+              plowActive={multiplayerState.localPlowActive}
+              selfScore={
+                multiplayerState.players.find(
+                  (p) => p.id === multiplayerState.selfId,
+                )?.snowCleared ?? 0
+              }
+              cargoMass={multiplayerState.localCargoMass}
+              cargoType={multiplayerState.localCargoType}
+              boss={multiplayerState.boss}
+              onDriveInput={(forward, turn, boost) =>
+                controllerRef.current?.setVirtualDriveInput(
+                  forward,
+                  turn,
+                  boost,
+                )
+              }
+              onTogglePlow={() =>
+                handleTogglePlowBlade(!multiplayerState.localPlowActive)
+              }
+              onBoostEmote={() =>
+                multiplayerClientRef.current?.sendEmote('sparkle')
+              }
+              onThrowAtBoss={() =>
+                controllerRef.current?.triggerLaunchCargoAtBoss()
+              }
+              onFocusBoss={() => controllerRef.current?.focusBoss()}
+            />
+          </>
         )}
 
         {/* WebGL Context Lost Fallback */}
@@ -702,6 +1111,52 @@ export default function App() {
             <Axis3d
               className={`w-4 h-4 shrink-0 ${
                 coordinatesOpen ? 'text-[#a6cfa0]' : 'text-[#4c6b3c]'
+              }`}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              hideSidebarTooltip();
+              handleOpenMultiplayer();
+            }}
+            onMouseEnter={(e) =>
+              showSidebarTooltip(e.currentTarget, {
+                id: 'multiplayer',
+                label: `Cozy Snow Plow (${multiplayerState.players.length})`,
+                category: 'Đa người chơi',
+                description:
+                  'Chọn xe ủi tuyết, lái cùng bạn bè trên hành tinh và dọn đống tuyết trực tuyến',
+              })
+            }
+            onMouseLeave={() => hideSidebarTooltip('multiplayer')}
+            onFocus={(e) =>
+              showSidebarTooltip(e.currentTarget, {
+                id: 'multiplayer',
+                label: `Cozy Snow Plow (${multiplayerState.players.length})`,
+                category: 'Đa người chơi',
+                description:
+                  'Chọn xe ủi tuyết, lái cùng bạn bè trên hành tinh và dọn đống tuyết trực tuyến',
+              })
+            }
+            onBlur={() => hideSidebarTooltip('multiplayer')}
+            aria-label="Mở chế độ đa người chơi Cozy Snow Plow"
+            aria-pressed={multiplayerOpen}
+            aria-describedby={
+              sidebarTooltip?.id === 'multiplayer'
+                ? 'sidebar-button-tooltip'
+                : undefined
+            }
+            className={`w-11 h-11 shrink-0 flex items-center justify-center rounded-xl border active:scale-95 transition-all cursor-pointer ${
+              multiplayerOpen
+                ? 'bg-[#264669] border-[#1d3550] text-[#f2f7fc]'
+                : 'bg-[#f3ede2] border-[#e2d7c5] text-[#382f27] hover:bg-[#eae1d3]'
+            }`}
+          >
+            <Snowflake
+              className={`w-4 h-4 shrink-0 ${
+                multiplayerOpen ? 'text-[#a8d8ff]' : 'text-[#2863a8]'
               }`}
             />
           </button>
@@ -1089,6 +1544,25 @@ export default function App() {
               }`}
             />
             <span>X,Y,Z</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenMultiplayer}
+            aria-pressed={multiplayerOpen}
+            className={`h-11 px-3 shrink-0 flex items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold cursor-pointer active:scale-95 transition-transform ${
+              multiplayerOpen
+                ? 'bg-[#264669] border-[#1d3550] text-[#f2f7fc]'
+                : 'bg-[#f3ede2] border-[#e2d7c5] text-[#382f27]'
+            }`}
+            aria-label="Mở chế độ đa người chơi Cozy Snow Plow"
+          >
+            <Snowflake
+              className={`w-4 h-4 shrink-0 ${
+                multiplayerOpen ? 'text-[#a8d8ff]' : 'text-[#2863a8]'
+              }`}
+            />
+            <span>Plow</span>
           </button>
 
           <div
