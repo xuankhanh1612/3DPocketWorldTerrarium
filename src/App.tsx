@@ -34,6 +34,7 @@ import {
   X,
 } from 'lucide-react';
 import { PocketWorldController } from './three/PocketWorldScene';
+import { WorldNavigationDock } from './components/WorldNavigationDock';
 import {
   CameraViewId,
   TimeMode,
@@ -142,6 +143,14 @@ export default function App() {
     dayCount: 1,
     activeTool: 'tree',
     activeView: 'orb',
+    interactionMode: 'spin',
+    autoRotate: false,
+    zoomPercent: 100,
+    rotationDeg: {
+      yaw: 0,
+      pitch: 0,
+      roll: 0,
+    },
     timeMode: 'auto',
     timeOfDay: 0.24,
     tourActive: false,
@@ -282,9 +291,41 @@ export default function App() {
       <div className="relative flex-1 min-w-0 h-full">
         <div
           ref={mountRef}
-          className="w-full h-full cursor-grab active:cursor-grabbing"
+          className={`w-full h-full ${
+            worldState.interactionMode === 'orbit'
+              ? 'cursor-move'
+              : 'cursor-grab active:cursor-grabbing'
+          }`}
           aria-label="Interactive 3D Pocket World Terrarium Planet"
         />
+
+        {/* 3D Zoom & Rotation Navigation Dock */}
+        {!worldState.tourActive && !webglLost && (
+          <WorldNavigationDock
+            worldState={worldState}
+            onSetInteractionMode={(mode) =>
+              controllerRef.current?.setInteractionMode(mode)
+            }
+            onSetAutoRotate={(enabled) =>
+              controllerRef.current?.setAutoRotate(enabled)
+            }
+            onZoomBy={(factor) => controllerRef.current?.zoomBy(factor)}
+            onSetZoomPercent={(pct) =>
+              controllerRef.current?.setZoomPercent(pct)
+            }
+            onRotateWorld={(yaw, pitch, roll, smooth) =>
+              controllerRef.current?.rotateWorldBy(yaw, pitch, roll, smooth)
+            }
+            onOrbitCamera={(az, pol) =>
+              controllerRef.current?.orbitCameraBy(az, pol)
+            }
+            onSnapOrientation={(preset) =>
+              controllerRef.current?.snapPlanetOrientation(preset)
+            }
+            onSelectCameraView={handleSelectView}
+            onResetView={() => controllerRef.current?.resetWorldView()}
+          />
+        )}
 
         {/* WebGL Context Lost Fallback */}
         {webglLost && (

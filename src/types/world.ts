@@ -32,6 +32,16 @@ export type ToolCategory = 'all' | 'village' | 'water' | 'nature' | 'weather' | 
 
 export type CameraViewId = 'orb' | 'surface' | 'orbit' | 'village';
 
+export type InteractionMode = 'spin' | 'orbit';
+
+export type PlanetOrientationPreset =
+  | 'front'
+  | 'back'
+  | 'left'
+  | 'right'
+  | 'top'
+  | 'bottom';
+
 export type TimeMode = 'auto' | 'day' | 'twilight' | 'night';
 
 export interface WorldState {
@@ -41,6 +51,14 @@ export interface WorldState {
   dayCount: number;
   activeTool: ToolId;
   activeView: CameraViewId;
+  interactionMode: InteractionMode;
+  autoRotate: boolean;
+  zoomPercent: number;
+  rotationDeg: {
+    yaw: number;
+    pitch: number;
+    roll: number;
+  };
   timeMode: TimeMode;
   /** 0..1 where 0.25 = warm noon/afternoon, 0.52 = blue twilight, 0.78 = deep night */
   timeOfDay: number;

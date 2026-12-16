@@ -1,5 +1,12 @@
 import * as THREE from 'three';
-import { CameraViewId, TimeMode, ToolId, WorldState } from '../types/world';
+import {
+  CameraViewId,
+  InteractionMode,
+  PlanetOrientationPreset,
+  TimeMode,
+  ToolId,
+  WorldState,
+} from '../types/world';
 import { createRoomEnvTexture } from '../utils/textures';
 import {
   BalloonEntity,
@@ -39,6 +46,21 @@ import { createPlanetTerrain } from './PlanetTerrain';
 import { createRoomEnvironment } from './RoomEnvironment';
 
 const UP_VEC = new THREE.Vector3(0, 1, 0);
+const DEFAULT_ORB_POS = new THREE.Vector3(-1.12, 0.78, 4.35);
+const DEFAULT_ORB_LOOK = new THREE.Vector3(0.08, -0.22, 0.0);
+const DEFAULT_ZOOM_DIST = DEFAULT_ORB_POS.distanceTo(DEFAULT_ORB_LOOK);
+const MIN_ZOOM_DIST = 1.14;
+const MAX_ZOOM_DIST = 6.1;
+
+const _camForward = new THREE.Vector3();
+const _camRight = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
+const _qYaw = new THREE.Quaternion();
+const _qPitch = new THREE.Quaternion();
+const _qRoll = new THREE.Quaternion();
+const _spherical = new THREE.Spherical();
+const _offsetVec = new THREE.Vector3();
+const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
 interface SparkleBurst {
   points: THREE.Points;
@@ -103,25 +125,35 @@ export class PocketWorldController {
   // Interaction & Inertia state
   private activeTool: ToolId = 'tree';
   private activeView: CameraViewId = 'orb';
+  private interactionMode: InteractionMode = 'spin';
+  private autoRotate = false;
   private timeMode: TimeMode = 'auto';
   private timeOfDay = 0.24; // Starts in warm sunlit afternoon
   private dayCount = 1;
 
   private isPointerDown = false;
   private isDraggingSpin = false;
+  private isDraggingOrbit = false;
   private pointerDownPos = new THREE.Vector2();
   private lastPointerPos = new THREE.Vector2();
   private angularVelocity = new THREE.Vector2(0.0, 0.0);
+  private targetPlanetQuat: THREE.Quaternion | null = null;
+  private lastReportedZoomPercent = 100;
+  private lastReportedDeg = { yaw: 0, pitch: 0, roll: 0 };
+  private pressedKeys = new Set<string>();
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private prevPinchDist: number | null = null;
+  private prevPinchMid: { x: number; y: number } | null = null;
 
   // Initial 3-second 360-degree intro spin state
   private introSpinActive = true;
   private introSpinElapsed = 0;
 
   // Camera choreography
-  private camCurrentPos = new THREE.Vector3(-1.12, 0.78, 4.35);
-  private camCurrentLook = new THREE.Vector3(0.08, -0.22, 0.0);
-  private camTargetPos = new THREE.Vector3(-1.12, 0.78, 4.35);
-  private camTargetLook = new THREE.Vector3(0.08, -0.22, 0.0);
+  private camCurrentPos = DEFAULT_ORB_POS.clone();
+  private camCurrentLook = DEFAULT_ORB_LOOK.clone();
+  private camTargetPos = DEFAULT_ORB_POS.clone();
+  private camTargetLook = DEFAULT_ORB_LOOK.clone();
 
   // 30-Second Choreographed Demo Tour state
   private tourActive = false;
@@ -1898,12 +1930,175 @@ export class PocketWorldController {
     }));
   }
 
+  public setInteractionMode(mode: InteractionMode) {
+    this.interactionMode = mode;
+    if (mode === 'orbit') {
+      this.cursorRing.visible = false;
+    }
+    this.onStateChange((prev) => ({ ...prev, interactionMode: mode }));
+  }
+
+  public setAutoRotate(enabled: boolean) {
+    this.autoRotate = enabled;
+    if (enabled) {
+      this.introSpinActive = false;
+      this.targetPlanetQuat = null;
+    }
+    this.onStateChange((prev) => ({ ...prev, autoRotate: enabled }));
+  }
+
+  private syncZoomState() {
+    const dist = this.camTargetPos.distanceTo(this.camTargetLook);
+    const pct = THREE.MathUtils.clamp(
+      Math.round((DEFAULT_ZOOM_DIST / Math.max(0.1, dist)) * 100),
+      75,
+      400,
+    );
+    if (pct !== this.lastReportedZoomPercent) {
+      this.lastReportedZoomPercent = pct;
+      this.onStateChange((prev) => ({ ...prev, zoomPercent: pct }));
+    }
+  }
+
+  private syncRotationState() {
+    _euler.setFromQuaternion(this.planetRoot.quaternion, 'YXZ');
+    const yaw = Math.round(THREE.MathUtils.radToDeg(_euler.y));
+    const pitch = Math.round(THREE.MathUtils.radToDeg(_euler.x));
+    const roll = Math.round(THREE.MathUtils.radToDeg(_euler.z));
+    if (
+      yaw !== this.lastReportedDeg.yaw ||
+      pitch !== this.lastReportedDeg.pitch ||
+      roll !== this.lastReportedDeg.roll
+    ) {
+      this.lastReportedDeg = { yaw, pitch, roll };
+      this.onStateChange((prev) => ({
+        ...prev,
+        rotationDeg: { yaw, pitch, roll },
+      }));
+    }
+  }
+
+  public zoomBy(factor: number) {
+    if (this.tourActive) return;
+    this.introSpinActive = false;
+    const zoomDir = _offsetVec
+      .copy(this.camTargetPos)
+      .sub(this.camTargetLook)
+      .normalize();
+    const dist = this.camTargetPos.distanceTo(this.camTargetLook);
+    const nextDist = THREE.MathUtils.clamp(
+      dist / factor,
+      MIN_ZOOM_DIST,
+      MAX_ZOOM_DIST,
+    );
+    this.camTargetPos
+      .copy(this.camTargetLook)
+      .addScaledVector(zoomDir, nextDist);
+    this.syncZoomState();
+  }
+
+  public setZoomPercent(percent: number) {
+    if (this.tourActive) return;
+    this.introSpinActive = false;
+    const clampedPct = THREE.MathUtils.clamp(percent, 75, 400);
+    const zoomDir = _offsetVec
+      .copy(this.camTargetPos)
+      .sub(this.camTargetLook)
+      .normalize();
+    const nextDist = THREE.MathUtils.clamp(
+      DEFAULT_ZOOM_DIST / (clampedPct / 100),
+      MIN_ZOOM_DIST,
+      MAX_ZOOM_DIST,
+    );
+    this.camTargetPos
+      .copy(this.camTargetLook)
+      .addScaledVector(zoomDir, nextDist);
+    this.syncZoomState();
+  }
+
+  public orbitCameraBy(deltaAzimuth: number, deltaPolar: number) {
+    if (this.tourActive) return;
+    this.introSpinActive = false;
+    _offsetVec.copy(this.camTargetPos).sub(this.camTargetLook);
+    _spherical.setFromVector3(_offsetVec);
+    _spherical.theta -= deltaAzimuth;
+    _spherical.phi = THREE.MathUtils.clamp(
+      _spherical.phi - deltaPolar,
+      0.18,
+      Math.PI * 0.54,
+    );
+    _offsetVec.setFromSpherical(_spherical);
+    this.camTargetPos.copy(this.camTargetLook).add(_offsetVec);
+  }
+
+  public rotateWorldBy(
+    deltaYaw: number,
+    deltaPitch: number,
+    deltaRoll = 0,
+    smoothStep = false,
+  ) {
+    if (this.tourActive) return;
+    this.introSpinActive = false;
+    this.angularVelocity.set(0, 0);
+
+    if (smoothStep) {
+      const baseQuat = this.targetPlanetQuat
+        ? this.targetPlanetQuat.clone()
+        : this.planetRoot.quaternion.clone();
+      this.getCameraBasisAxes();
+      _qYaw.setFromAxisAngle(_camUp, deltaYaw);
+      _qPitch.setFromAxisAngle(_camRight, deltaPitch);
+      _qRoll.setFromAxisAngle(_camForward, -deltaRoll);
+      baseQuat.premultiply(_qYaw).premultiply(_qPitch).premultiply(_qRoll).normalize();
+      this.targetPlanetQuat = baseQuat;
+    } else {
+      this.targetPlanetQuat = null;
+      this.applyPlanetSpin(deltaYaw, deltaPitch, deltaRoll);
+    }
+  }
+
+  public snapPlanetOrientation(preset: PlanetOrientationPreset) {
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+    this.angularVelocity.set(0, 0);
+    const target = new THREE.Quaternion();
+    switch (preset) {
+      case 'front':
+        target.identity();
+        break;
+      case 'back':
+        target.setFromAxisAngle(UP_VEC, Math.PI);
+        break;
+      case 'left':
+        target.setFromAxisAngle(UP_VEC, Math.PI / 2);
+        break;
+      case 'right':
+        target.setFromAxisAngle(UP_VEC, -Math.PI / 2);
+        break;
+      case 'top':
+        target.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+        break;
+      case 'bottom':
+        target.setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+        break;
+    }
+    this.targetPlanetQuat = target;
+  }
+
+  public resetWorldView() {
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+    this.angularVelocity.set(0, 0);
+    this.targetPlanetQuat = new THREE.Quaternion();
+    this.applyCameraPreset('orb', false);
+  }
+
   public applyCameraPreset(view: CameraViewId, immediate = false) {
     this.activeView = view;
     if (view === 'orb') {
       // Slightly above and to the left, orb filling ~60% of image height
-      this.camTargetPos.set(-1.12, 0.78, 4.35);
-      this.camTargetLook.set(0.08, -0.22, 0.0);
+      this.camTargetPos.copy(DEFAULT_ORB_POS);
+      this.camTargetLook.copy(DEFAULT_ORB_LOOK);
     } else if (view === 'surface') {
       // Low horizon-skimming view across coastal beach, sea, and hills
       this.camTargetPos.set(0.62, 0.22, 1.44);
@@ -1925,6 +2120,7 @@ export class PocketWorldController {
       this.camera.lookAt(this.camCurrentLook);
     }
 
+    this.syncZoomState();
     this.onStateChange((prev) => ({ ...prev, activeView: view }));
   }
 
@@ -2636,11 +2832,37 @@ export class PocketWorldController {
       return null;
     };
 
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0 && e.button !== 2) return;
+      if (e.button !== 0 && e.button !== 2 && e.pointerType === 'mouse') return;
       if (this.tourActive) return;
+
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        this.prevPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        this.prevPinchMid = {
+          x: (pts[0].x + pts[1].x) * 0.5,
+          y: (pts[0].y + pts[1].y) * 0.5,
+        };
+        this.isDraggingSpin = false;
+        this.isDraggingOrbit = true;
+        this.cursorRing.visible = false;
+        return;
+      }
+
       this.isPointerDown = true;
       this.isDraggingSpin = false;
+      this.isDraggingOrbit =
+        this.interactionMode === 'orbit' ||
+        e.button === 2 ||
+        e.shiftKey ||
+        e.altKey;
+      this.targetPlanetQuat = null;
       this.pointerDownPos.set(e.clientX, e.clientY);
       this.lastPointerPos.set(e.clientX, e.clientY);
     };
@@ -2649,17 +2871,51 @@ export class PocketWorldController {
       if (this.tourActive) {
         return;
       }
-      const hitDir = getTerrainHit(e);
-      if (hitDir && !this.isDraggingSpin) {
-        this.cursorRing.visible = true;
-        const surf = this.terrain.getSurfacePointAndNormal(hitDir);
-        this.orientObjectOnSurface(
-          this.cursorRing,
-          hitDir,
-          0,
-          0.004,
-          surf.isWater,
-        );
+
+      if (this.activePointers.has(e.pointerId)) {
+        this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      }
+
+      // Two-finger pinch-to-zoom & 3D orbit
+      if (this.activePointers.size === 2) {
+        const pts = Array.from(this.activePointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const mid = {
+          x: (pts[0].x + pts[1].x) * 0.5,
+          y: (pts[0].y + pts[1].y) * 0.5,
+        };
+        if (this.prevPinchDist !== null && this.prevPinchDist > 8) {
+          const ratio = dist / this.prevPinchDist;
+          if (Math.abs(ratio - 1) > 0.002) {
+            this.zoomBy(ratio);
+          }
+        }
+        if (this.prevPinchMid !== null) {
+          const mdx = mid.x - this.prevPinchMid.x;
+          const mdy = mid.y - this.prevPinchMid.y;
+          this.orbitCameraBy(mdx * 0.0055, mdy * 0.0055);
+        }
+        this.prevPinchDist = dist;
+        this.prevPinchMid = mid;
+        this.cursorRing.visible = false;
+        return;
+      }
+
+      if (this.interactionMode === 'spin' && !this.isDraggingOrbit) {
+        const hitDir = getTerrainHit(e);
+        if (hitDir && !this.isDraggingSpin) {
+          this.cursorRing.visible = true;
+          const surf = this.terrain.getSurfacePointAndNormal(hitDir);
+          this.orientObjectOnSurface(
+            this.cursorRing,
+            hitDir,
+            0,
+            0.004,
+            surf.isWater,
+          );
+        } else {
+          this.cursorRing.visible = false;
+        }
       } else {
         this.cursorRing.visible = false;
       }
@@ -2679,44 +2935,62 @@ export class PocketWorldController {
       }
 
       if (this.isDraggingSpin) {
-        // Spin the planet with gentle inertia
-        this.angularVelocity.x = dx * 0.0055;
-        this.angularVelocity.y = dy * 0.0055;
-        this.applyPlanetSpin(this.angularVelocity.x, this.angularVelocity.y);
+        if (this.isDraggingOrbit) {
+          this.orbitCameraBy(dx * 0.006, dy * 0.006);
+        } else {
+          // Spin the 3D planet with gentle inertia relative to camera view
+          this.angularVelocity.x = dx * 0.0055;
+          this.angularVelocity.y = dy * 0.0055;
+          this.applyPlanetSpin(this.angularVelocity.x, this.angularVelocity.y);
+        }
       }
 
       this.lastPointerPos.set(e.clientX, e.clientY);
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size < 2) {
+        this.prevPinchDist = null;
+        this.prevPinchMid = null;
+      }
+
       if (!this.isPointerDown) return;
       this.isPointerDown = false;
 
-      if (!this.isDraggingSpin && e.button === 0) {
+      if (
+        !this.isDraggingSpin &&
+        !this.isDraggingOrbit &&
+        this.interactionMode === 'spin' &&
+        e.button === 0
+      ) {
         const hitDir = getTerrainHit(e);
         if (hitDir) {
           this.handleSurfaceAction(hitDir);
         }
       }
       this.isDraggingSpin = false;
+      this.isDraggingOrbit = false;
     };
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (this.tourActive) return;
-      const zoomDir = this.camTargetPos
-        .clone()
+      this.introSpinActive = false;
+      const zoomDir = _offsetVec
+        .copy(this.camTargetPos)
         .sub(this.camTargetLook)
         .normalize();
       const dist = this.camTargetPos.distanceTo(this.camTargetLook);
       const nextDist = THREE.MathUtils.clamp(
         dist + e.deltaY * 0.0022,
-        1.15,
-        5.6,
+        MIN_ZOOM_DIST,
+        MAX_ZOOM_DIST,
       );
       this.camTargetPos
         .copy(this.camTargetLook)
         .addScaledVector(zoomDir, nextDist);
+      this.syncZoomState();
     };
 
     const onResize = () => {
@@ -2736,38 +3010,103 @@ export class PocketWorldController {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && this.tourActive) {
         this.stopTour();
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (this.tourActive) return;
+
+      this.pressedKeys.add(e.code);
+
+      if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        this.zoomBy(1.18);
+      } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        this.zoomBy(1 / 1.18);
+      } else if (e.key === '0' || e.code === 'KeyR') {
+        this.resetWorldView();
+      } else if (e.code === 'Space') {
+        e.preventDefault();
+        this.setAutoRotate(!this.autoRotate);
+      } else if (e.key === '1') {
+        this.setInteractionMode('spin');
+      } else if (e.key === '2') {
+        this.setInteractionMode('orbit');
       }
     };
 
+    const onKeyUp = (e: KeyboardEvent) => {
+      this.pressedKeys.delete(e.code);
+    };
+
+    const onWindowBlur = () => {
+      this.pressedKeys.clear();
+      this.activePointers.clear();
+      this.prevPinchDist = null;
+      this.prevPinchMid = null;
+      this.isPointerDown = false;
+      this.isDraggingSpin = false;
+      this.isDraggingOrbit = false;
+    };
+
+    dom.addEventListener('contextmenu', onContextMenu);
     dom.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
     dom.addEventListener('wheel', onWheel, { passive: false });
     window.addEventListener('resize', onResize);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
 
     // Save cleanup reference
     (this as unknown as { _cleanup: () => void })._cleanup = () => {
       resizeObserver.disconnect();
+      dom.removeEventListener('contextmenu', onContextMenu);
       dom.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
     };
   }
 
-  private applyPlanetSpin(deltaYaw: number, deltaPitch: number) {
-    const qYaw = new THREE.Quaternion().setFromAxisAngle(
-      new THREE.Vector3(0, 1, 0),
-      deltaYaw,
-    );
-    const qPitch = new THREE.Quaternion().setFromAxisAngle(
-      new THREE.Vector3(1, 0, 0),
-      deltaPitch,
-    );
-    this.planetRoot.quaternion.premultiply(qYaw).premultiply(qPitch);
+  private getCameraBasisAxes() {
+    _camForward
+      .subVectors(this.camCurrentLook, this.camCurrentPos)
+      .normalize();
+    _camRight.crossVectors(_camForward, UP_VEC);
+    if (_camRight.lengthSq() < 1e-5) {
+      _camRight.set(1, 0, 0);
+    } else {
+      _camRight.normalize();
+    }
+    _camUp.crossVectors(_camRight, _camForward).normalize();
+  }
+
+  private applyPlanetSpin(deltaYaw: number, deltaPitch: number, deltaRoll = 0) {
+    this.getCameraBasisAxes();
+    _qYaw.setFromAxisAngle(_camUp, deltaYaw);
+    _qPitch.setFromAxisAngle(_camRight, deltaPitch);
+    _qRoll.setFromAxisAngle(_camForward, -deltaRoll);
+    this.planetRoot.quaternion
+      .premultiply(_qYaw)
+      .premultiply(_qPitch)
+      .premultiply(_qRoll)
+      .normalize();
   }
 
   private animate = () => {
@@ -2794,7 +3133,7 @@ export class PocketWorldController {
 
     // 2. Initial 3-second 360° spin on load, then pause and zoom out a bit
     if (this.introSpinActive) {
-      if (this.isDraggingSpin || this.tourActive) {
+      if (this.isDraggingSpin || this.tourActive || this.pressedKeys.size > 0) {
         this.introSpinActive = false;
       } else {
         this.introSpinElapsed += dt;
@@ -2816,15 +3155,66 @@ export class PocketWorldController {
           this.camTargetPos
             .copy(this.camTargetLook)
             .addScaledVector(zoomDir, currentDist * 1.14);
+          this.syncZoomState();
         }
       }
-    } else if (!this.isPointerDown && !this.tourActive) {
-      // Planet rotational inertia when not actively dragging
-      if (this.angularVelocity.lengthSq() > 1e-7) {
-        this.applyPlanetSpin(this.angularVelocity.x, this.angularVelocity.y);
-        this.angularVelocity.multiplyScalar(0.94); // Gentle inertia damping
+    } else if (!this.tourActive) {
+      // Keyboard 3D rotation (Arrows / WASD / Q & E)
+      if (this.pressedKeys.size > 0) {
+        const rotSpeed = 1.45 * dt;
+        let kYaw = 0;
+        let kPitch = 0;
+        let kRoll = 0;
+        if (this.pressedKeys.has('ArrowLeft') || this.pressedKeys.has('KeyA')) {
+          kYaw -= rotSpeed;
+        }
+        if (this.pressedKeys.has('ArrowRight') || this.pressedKeys.has('KeyD')) {
+          kYaw += rotSpeed;
+        }
+        if (this.pressedKeys.has('ArrowUp') || this.pressedKeys.has('KeyW')) {
+          kPitch -= rotSpeed;
+        }
+        if (this.pressedKeys.has('ArrowDown') || this.pressedKeys.has('KeyS')) {
+          kPitch += rotSpeed;
+        }
+        if (this.pressedKeys.has('KeyQ')) {
+          kRoll -= rotSpeed;
+        }
+        if (this.pressedKeys.has('KeyE')) {
+          kRoll += rotSpeed;
+        }
+        if (kYaw !== 0 || kPitch !== 0 || kRoll !== 0) {
+          this.targetPlanetQuat = null;
+          this.angularVelocity.set(0, 0);
+          if (this.interactionMode === 'orbit') {
+            this.orbitCameraBy(-kYaw * 0.85, kPitch * 0.85);
+          } else {
+            this.applyPlanetSpin(kYaw, kPitch, kRoll);
+          }
+        }
+      }
+
+      // Smooth slerp to snapped orientation / reset pose
+      if (this.targetPlanetQuat) {
+        const alpha = 1.0 - Math.exp(-dt * 8.0);
+        this.planetRoot.quaternion.slerp(this.targetPlanetQuat, alpha).normalize();
+        if (this.planetRoot.quaternion.angleTo(this.targetPlanetQuat) < 0.001) {
+          this.planetRoot.quaternion.copy(this.targetPlanetQuat);
+          this.targetPlanetQuat = null;
+        }
+      } else if (!this.isPointerDown) {
+        // Planet rotational inertia when not actively dragging
+        if (this.angularVelocity.lengthSq() > 1e-7) {
+          this.applyPlanetSpin(this.angularVelocity.x, this.angularVelocity.y);
+          this.angularVelocity.multiplyScalar(0.94); // Gentle inertia damping
+        } else if (this.autoRotate) {
+          // Gentle continuous 3D turntable rotation
+          this.applyPlanetSpin(dt * 0.32, 0, 0);
+        }
       }
     }
+
+    this.syncRotationState();
 
     // 3. Smooth Camera Interpolation
     this.camCurrentPos.lerp(this.camTargetPos, 1.0 - Math.exp(-dt * 4.5));
