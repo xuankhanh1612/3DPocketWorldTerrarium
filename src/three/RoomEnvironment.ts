@@ -9,6 +9,12 @@ export interface RoomEnvironmentHandles {
   group: THREE.Group;
   orbGlassMaterial: THREE.ShaderMaterial;
   skyMaterial: THREE.ShaderMaterial;
+  setThemeAtmosphere: (
+    skyTint: string,
+    skyTintStrength: number,
+    starBoost: number,
+    glassTint: string,
+  ) => void;
   updateTimeOfDay: (
     dayFactor: number,
     twilightFactor: number,
@@ -38,6 +44,9 @@ export function createRoomEnvironment(
       uTwilightFactor: { value: 0.0 },
       uNightFactor: { value: 0.0 },
       uTime: { value: 0.0 },
+      uSkyTint: { value: new THREE.Color('#000000') },
+      uSkyTintStrength: { value: 0.0 },
+      uStarBoost: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
@@ -56,6 +65,9 @@ export function createRoomEnvironment(
       uniform float uTwilightFactor;
       uniform float uNightFactor;
       uniform float uTime;
+      uniform vec3 uSkyTint;
+      uniform float uSkyTintStrength;
+      uniform float uStarBoost;
 
       float hash(vec2 p) {
         return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -88,14 +100,19 @@ export function createRoomEnvironment(
 
         vec3 sky = dayCol * uDayFactor + twiCol * uTwilightFactor + nightCol * uNightFactor;
 
-        // Subtle distant stars in twilight/night
-        float starVisibility = clamp(uNightFactor + uTwilightFactor * 0.4, 0.0, 1.0);
-        if (starVisibility > 0.01 && dir.y > -0.05) {
+        if (uSkyTintStrength > 0.001) {
+          vec3 tintGrad = mix(uSkyTint * 1.35, uSkyTint * 0.55, h);
+          sky = mix(sky, tintGrad, uSkyTintStrength * mix(1.0, 0.55, uNightFactor));
+        }
+
+        // Subtle distant stars in twilight/night or cosmic themes
+        float starVisibility = clamp(uNightFactor + uTwilightFactor * 0.4 + uStarBoost, 0.0, 1.0);
+        if (starVisibility > 0.01 && dir.y > -0.15) {
           vec2 grid = floor(vUv * vec2(260.0, 130.0));
           float n = hash(grid);
-          if (n > 0.992) {
+          if (n > 0.991) {
             float twinkle = 0.6 + 0.4 * sin(uTime * 2.5 + n * 80.0);
-            sky += vec3(0.92, 0.95, 1.0) * twinkle * starVisibility * smoothstep(-0.05, 0.25, dir.y);
+            sky += vec3(0.92, 0.95, 1.0) * twinkle * starVisibility * smoothstep(-0.15, 0.22, dir.y);
           }
         }
 
@@ -449,6 +466,7 @@ export function createRoomEnvironment(
       uDayFactor: { value: 1.0 },
       uTwilightFactor: { value: 0.0 },
       uNightFactor: { value: 0.0 },
+      uGlassTint: { value: new THREE.Color('#b8f0d8') },
     },
     vertexShader: /* glsl */ `
       varying vec3 vNormalWorld;
@@ -474,6 +492,7 @@ export function createRoomEnvironment(
       uniform float uDayFactor;
       uniform float uTwilightFactor;
       uniform float uNightFactor;
+      uniform vec3 uGlassTint;
 
       void main() {
         vec3 N = normalize(vNormalWorld);
@@ -488,10 +507,10 @@ export function createRoomEnvironment(
         float outerEdge = smoothstep(0.34, 0.04, ndotv);
         float innerWallStep = smoothstep(0.28, 0.22, ndotv) * (1.0 - smoothstep(0.22, 0.14, ndotv));
 
-        // Faint soda-lime / borosilicate green edge tint
+        // Faint borosilicate edge tint influenced by active world theme
         vec3 glassGreen = mix(
-          vec3(0.72, 0.94, 0.84),
-          vec3(0.55, 0.85, 0.78),
+          uGlassTint,
+          uGlassTint * 0.78,
           uNightFactor * 0.5
         );
 
@@ -580,10 +599,23 @@ export function createRoomEnvironment(
     orbGlassMaterial.uniforms.uNightFactor.value = nightFactor;
   };
 
+  const setThemeAtmosphere = (
+    skyTint: string,
+    skyTintStrength: number,
+    starBoost: number,
+    glassTint: string,
+  ) => {
+    skyMaterial.uniforms.uSkyTint.value.set(skyTint);
+    skyMaterial.uniforms.uSkyTintStrength.value = skyTintStrength;
+    skyMaterial.uniforms.uStarBoost.value = starBoost;
+    orbGlassMaterial.uniforms.uGlassTint.value.set(glassTint);
+  };
+
   return {
     group,
     orbGlassMaterial,
     skyMaterial,
+    setThemeAtmosphere,
     updateTimeOfDay,
   };
 }

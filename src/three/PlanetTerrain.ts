@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { TerrainThemePalette } from '../types/themes';
 
 export interface UniqueVertex {
   baseDir: THREE.Vector3;
@@ -43,6 +44,7 @@ export interface PlanetTerrainHandles {
   ) => boolean;
   applyRainAtDirection: (dir: THREE.Vector3, dt: number) => void;
   applySnowAtDirection: (dir: THREE.Vector3, dt: number) => void;
+  setThemePalette: (palette: TerrainThemePalette) => void;
   update: (elapsedTime: number, dt: number, nightFactor: number) => void;
 }
 
@@ -207,6 +209,7 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
   const colRockDark = new THREE.Color('#6f7582');
   const colSnow = new THREE.Color('#f7fbff');
   const colSnowShade = new THREE.Color('#e3eef9');
+  let baseSnowCover = 0;
 
   const tempColor = new THREE.Color();
   const p0 = new THREE.Vector3();
@@ -278,9 +281,19 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
         tempColor.multiplyScalar(darken);
       }
 
-      if (facet.snowCover > 0.001 && avgR >= seaLevel) {
+      const effectiveSnow = Math.max(
+        facet.snowCover,
+        baseSnowCover > 0.01
+          ? THREE.MathUtils.clamp(
+              baseSnowCover * (0.72 + facet.noiseSeed * 0.45),
+              0,
+              1,
+            )
+          : 0,
+      );
+      if (effectiveSnow > 0.001 && avgR >= seaLevel) {
         const snowTarget = facet.noiseSeed > 0.45 ? colSnow : colSnowShade;
-        tempColor.lerp(snowTarget, Math.min(1.0, facet.snowCover * 0.92));
+        tempColor.lerp(snowTarget, Math.min(1.0, effectiveSnow * 0.92));
       }
 
       const baseIdx = f * 3;
@@ -574,6 +587,37 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
     }
   };
 
+  const setThemePalette = (palette: TerrainThemePalette) => {
+    colDeepSand.set(palette.deepSand);
+    colBeachSand.set(palette.beachSand);
+    colWarmSand.set(palette.warmSand);
+    colGrassLight.set(palette.grassLight);
+    colGrassMid.set(palette.grassMid);
+    colGrassDeep.set(palette.grassDeep);
+    colRock.set(palette.rock);
+    colRockDark.set(palette.rockDark);
+    colSnow.set(palette.snow);
+    colSnowShade.set(palette.snowShade);
+    baseSnowCover = palette.baseSnowCover;
+
+    terrainMaterial.roughness = palette.roughness;
+    terrainMaterial.metalness = palette.metalness;
+    terrainMaterial.needsUpdate = true;
+
+    colShallowShore.set(palette.waterShallow);
+    colMidTurquoise.set(palette.waterMid);
+    colDeepSea.set(palette.waterDeep);
+    waterMaterial.opacity = palette.waterOpacity;
+    waterMaterial.roughness = palette.waterRoughness;
+    waterMaterial.metalness = palette.waterMetalness;
+    waterMaterial.emissive.set(palette.waterEmissive);
+    waterMaterial.emissiveIntensity = palette.waterEmissiveIntensity;
+    waterMaterial.needsUpdate = true;
+
+    updateTerrainColorsOnly();
+    updateWaterColors();
+  };
+
   return {
     group,
     terrainMesh,
@@ -588,6 +632,7 @@ export function createPlanetTerrain(): PlanetTerrainHandles {
     sculptAtDirection,
     applyRainAtDirection,
     applySnowAtDirection,
+    setThemePalette,
     update,
   };
 }

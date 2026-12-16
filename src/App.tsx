@@ -17,6 +17,7 @@ import {
   LampFloor,
   Moon,
   Mountain,
+  Palette,
   Pencil,
   Play,
   Rainbow,
@@ -35,6 +36,8 @@ import {
 } from 'lucide-react';
 import { PocketWorldController } from './three/PocketWorldScene';
 import { WorldNavigationDock } from './components/WorldNavigationDock';
+import { ThemeBrowserModal } from './components/ThemeBrowserModal';
+import { WORLD_THEMES, WorldThemeId } from './types/themes';
 import {
   CameraViewId,
   TimeMode,
@@ -143,6 +146,7 @@ export default function App() {
     dayCount: 1,
     activeTool: 'tree',
     activeView: 'orb',
+    activeTheme: 'meadow',
     interactionMode: 'spin',
     autoRotate: false,
     zoomPercent: 100,
@@ -172,6 +176,7 @@ export default function App() {
   const [isEditingName, setIsEditingName] = useState(false);
   const [webglLost, setWebglLost] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [themesOpen, setThemesOpen] = useState(false);
   const [sidebarTooltip, setSidebarTooltip] =
     useState<SidebarTooltipData | null>(null);
 
@@ -274,12 +279,21 @@ export default function App() {
 
   const handleToggleTour = () => {
     setFiltersOpen(false);
+    setThemesOpen(false);
     if (worldState.tourActive) {
       controllerRef.current?.stopTour();
     } else {
       controllerRef.current?.startTour();
     }
   };
+
+  const handleSelectTheme = (themeId: WorldThemeId, syncName: boolean) => {
+    controllerRef.current?.setWorldTheme(themeId, syncName);
+  };
+
+  const activeThemeDef =
+    WORLD_THEMES.find((t) => t.id === worldState.activeTheme) ??
+    WORLD_THEMES[0];
 
   const orderedTools = TOOL_GROUPS.flatMap((group) =>
     TOOL_DEFINITIONS.filter((t) => t.category === group.category),
@@ -324,6 +338,10 @@ export default function App() {
             }
             onSelectCameraView={handleSelectView}
             onResetView={() => controllerRef.current?.resetWorldView()}
+            onOpenThemes={() => {
+              setFiltersOpen(false);
+              setThemesOpen(true);
+            }}
           />
         )}
 
@@ -354,6 +372,7 @@ export default function App() {
             type="button"
             onClick={() => {
               hideSidebarTooltip();
+              setThemesOpen(false);
               setFiltersOpen(true);
             }}
             onMouseEnter={(e) =>
@@ -385,6 +404,44 @@ export default function App() {
             className="w-11 h-11 shrink-0 flex items-center justify-center rounded-xl bg-[#382f27] text-[#fcf8f0] border border-[#261f19] hover:bg-[#4d4136] active:scale-95 transition-all cursor-pointer"
           >
             <SlidersHorizontal className="w-4 h-4 shrink-0" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              hideSidebarTooltip();
+              setFiltersOpen(false);
+              setThemesOpen(true);
+            }}
+            onMouseEnter={(e) =>
+              showSidebarTooltip(e.currentTarget, {
+                id: 'themes',
+                label: `Theme: ${activeThemeDef.name}`,
+                category: 'World Themes',
+                description:
+                  '4 Mùa, Ngũ Hành, Hệ Mặt Trời, Lễ Tết (Noel, Tết) & 12 Con Giáp',
+              })
+            }
+            onMouseLeave={() => hideSidebarTooltip('themes')}
+            onFocus={(e) =>
+              showSidebarTooltip(e.currentTarget, {
+                id: 'themes',
+                label: `Theme: ${activeThemeDef.name}`,
+                category: 'World Themes',
+                description:
+                  '4 Mùa, Ngũ Hành, Hệ Mặt Trời, Lễ Tết (Noel, Tết) & 12 Con Giáp',
+              })
+            }
+            onBlur={() => hideSidebarTooltip('themes')}
+            aria-label="Open World Themes"
+            aria-describedby={
+              sidebarTooltip?.id === 'themes'
+                ? 'sidebar-button-tooltip'
+                : undefined
+            }
+            className="w-11 h-11 shrink-0 flex items-center justify-center rounded-xl bg-[#f3ede2] border border-[#e2d7c5] text-[#382f27] hover:bg-[#eae1d3] active:scale-95 transition-all cursor-pointer"
+          >
+            <Palette className="w-4 h-4 shrink-0 text-[#4c6b3c]" />
           </button>
 
           <div className="w-8 h-px bg-[#e2d7c5] shrink-0" aria-hidden="true" />
@@ -455,7 +512,7 @@ export default function App() {
       )}
 
       {/* Instant Floating Tooltip for Desktop Right-Sidebar Buttons */}
-      {!worldState.tourActive && !filtersOpen && sidebarTooltip && (
+      {!worldState.tourActive && !filtersOpen && !themesOpen && sidebarTooltip && (
         <div
           id="sidebar-button-tooltip"
           role="tooltip"
@@ -728,12 +785,28 @@ export default function App() {
         >
           <button
             type="button"
-            onClick={() => setFiltersOpen(true)}
-            className="h-11 px-3.5 shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-[#382f27] text-[#fcf8f0] border border-[#261f19] text-xs font-semibold cursor-pointer active:scale-95 transition-transform"
+            onClick={() => {
+              setThemesOpen(false);
+              setFiltersOpen(true);
+            }}
+            className="h-11 px-3 shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-[#382f27] text-[#fcf8f0] border border-[#261f19] text-xs font-semibold cursor-pointer active:scale-95 transition-transform"
             aria-label="Open Filters"
           >
             <SlidersHorizontal className="w-4 h-4 shrink-0" />
             <span>Filters</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setFiltersOpen(false);
+              setThemesOpen(true);
+            }}
+            className="h-11 px-3 shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-[#f3ede2] text-[#382f27] border border-[#e2d7c5] text-xs font-semibold cursor-pointer active:scale-95 transition-transform"
+            aria-label="Open World Themes"
+          >
+            <Palette className="w-4 h-4 shrink-0 text-[#4c6b3c]" />
+            <span>Themes</span>
           </button>
 
           <div
@@ -932,6 +1005,16 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* World Themes Browser Modal (4 Mùa, Ngũ Hành, Hệ Mặt Trời, Lễ Tết, 12 Con Giáp) */}
+      {!worldState.tourActive && (
+        <ThemeBrowserModal
+          isOpen={themesOpen}
+          activeThemeId={worldState.activeTheme}
+          onClose={() => setThemesOpen(false)}
+          onSelectTheme={handleSelectTheme}
+        />
       )}
     </div>
   );

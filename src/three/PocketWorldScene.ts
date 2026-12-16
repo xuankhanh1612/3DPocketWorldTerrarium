@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import {
+  ThemeParticleType,
+  ThemeRingStyle,
+  WORLD_THEMES,
+  WorldThemeId,
+} from '../types/themes';
+import {
   CameraViewId,
   InteractionMode,
   PlanetOrientationPreset,
@@ -98,6 +104,20 @@ export class PocketWorldController {
   private firefliesPoints!: THREE.Points;
   private firefliesMat!: THREE.PointsMaterial;
   private firefliesBasePositions: THREE.Vector3[] = [];
+
+  // Theme 3D Decor (Planetary rings, Zodiac astrolabe) & Theme Particles (Snow, Petals, Leaves, Embers, Stars)
+  private activeThemeId: WorldThemeId = 'meadow';
+  private activeParticleType: ThemeParticleType = 'none';
+  private activeRingStyle: ThemeRingStyle = 'none';
+  private themeDecorGroup!: THREE.Group;
+  private themeRingPivot!: THREE.Group;
+  private themeParticlesPoints!: THREE.Points;
+  private themeParticlesMat!: THREE.PointsMaterial;
+  private themeParticleMeta: {
+    basePos: THREE.Vector3;
+    speed: number;
+    phase: number;
+  }[] = [];
 
   // Entities
   private placedObjects: PlacedObjectEntity[] = [];
@@ -255,6 +275,9 @@ export class PocketWorldController {
 
     // 5. Drifting Fireflies inside the glass orb (for Twilight / Night mode)
     this.initFireflies();
+
+    // 5b. Theme 3D Rings & Atmosphere Particles
+    this.initThemeAtmosphere();
 
     // 6. Surface Placement Cursor Ring
     const ringGeo = new THREE.RingGeometry(0.028, 0.036, 24);
@@ -483,6 +506,211 @@ export class PocketWorldController {
 
     this.firefliesPoints = new THREE.Points(geo, this.firefliesMat);
     this.planetRoot.add(this.firefliesPoints);
+  }
+
+  private initThemeAtmosphere() {
+    this.themeDecorGroup = new THREE.Group();
+    this.planetRoot.add(this.themeDecorGroup);
+
+    this.themeRingPivot = new THREE.Group();
+    this.themeDecorGroup.add(this.themeRingPivot);
+
+    const count = 64;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      const dir = new THREE.Vector3(
+        Math.random() - 0.5,
+        Math.random() - 0.5,
+        Math.random() - 0.5,
+      ).normalize();
+      const r = 0.86 + Math.random() * 0.46;
+      const pos = dir.multiplyScalar(r);
+      this.themeParticleMeta.push({
+        basePos: pos,
+        speed: 0.6 + Math.random() * 0.8,
+        phase: Math.random() * Math.PI * 2,
+      });
+      positions[i * 3] = pos.x;
+      positions[i * 3 + 1] = pos.y;
+      positions[i * 3 + 2] = pos.z;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+    grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.75)');
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+
+    this.themeParticlesMat = new THREE.PointsMaterial({
+      map: tex,
+      color: new THREE.Color('#ffffff'),
+      size: 0.045,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+    });
+
+    this.themeParticlesPoints = new THREE.Points(geo, this.themeParticlesMat);
+    this.themeParticlesPoints.visible = false;
+    this.planetRoot.add(this.themeParticlesPoints);
+  }
+
+  private rebuildThemeRing(
+    style: ThemeRingStyle,
+    ringColorHex: string,
+    zodiacIndex?: number,
+  ) {
+    while (this.themeRingPivot.children.length > 0) {
+      const child = this.themeRingPivot.children[0];
+      this.themeRingPivot.remove(child);
+      child.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.geometry.dispose();
+          if (Array.isArray(m.material)) {
+            m.material.forEach((mat) => mat.dispose());
+          } else {
+            m.material.dispose();
+          }
+        }
+      });
+    }
+
+    this.activeRingStyle = style;
+    this.themeRingPivot.rotation.set(0, 0, 0);
+
+    if (style === 'none') return;
+
+    if (style === 'saturn') {
+      this.themeRingPivot.rotation.set(1.26, 0.24, 0.16);
+      const innerGeo = new THREE.RingGeometry(0.95, 1.04, 72);
+      const innerMat = new THREE.MeshBasicMaterial({
+        color: ringColorHex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.32,
+        depthWrite: false,
+      });
+      const innerRing = new THREE.Mesh(innerGeo, innerMat);
+
+      const mainGeo = new THREE.RingGeometry(1.07, 1.32, 72);
+      const mainMat = new THREE.MeshBasicMaterial({
+        color: ringColorHex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.62,
+        depthWrite: false,
+      });
+      const mainRing = new THREE.Mesh(mainGeo, mainMat);
+
+      const outerGeo = new THREE.RingGeometry(1.34, 1.4, 72);
+      const outerMat = new THREE.MeshBasicMaterial({
+        color: '#fff6db',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.38,
+        depthWrite: false,
+      });
+      const outerRing = new THREE.Mesh(outerGeo, outerMat);
+
+      this.themeRingPivot.add(innerRing, mainRing, outerRing);
+    } else if (style === 'ice') {
+      this.themeRingPivot.rotation.set(0.22, 0.18, 1.36);
+      const iceGeo = new THREE.RingGeometry(1.04, 1.24, 64);
+      const iceMat = new THREE.MeshBasicMaterial({
+        color: ringColorHex,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.44,
+        depthWrite: false,
+      });
+      const iceRing = new THREE.Mesh(iceGeo, iceMat);
+
+      const thinTorus = new THREE.Mesh(
+        new THREE.TorusGeometry(1.15, 0.004, 8, 64),
+        new THREE.MeshBasicMaterial({
+          color: '#ffffff',
+          transparent: true,
+          opacity: 0.55,
+        }),
+      );
+      this.themeRingPivot.add(iceRing, thinTorus);
+    } else if (style === 'gold') {
+      this.themeRingPivot.rotation.set(1.18, -0.3, 0.25);
+      const goldMat = new THREE.MeshStandardMaterial({
+        color: ringColorHex,
+        emissive: new THREE.Color(ringColorHex),
+        emissiveIntensity: 0.35,
+        metalness: 0.85,
+        roughness: 0.22,
+      });
+      const primary = new THREE.Mesh(
+        new THREE.TorusGeometry(1.12, 0.0085, 10, 72),
+        goldMat,
+      );
+      const secondary = new THREE.Mesh(
+        new THREE.TorusGeometry(1.22, 0.0045, 8, 72),
+        new THREE.MeshBasicMaterial({
+          color: '#fff3ba',
+          transparent: true,
+          opacity: 0.55,
+        }),
+      );
+      secondary.rotation.x = 0.28;
+      this.themeRingPivot.add(primary, secondary);
+    } else if (style === 'zodiac') {
+      this.themeRingPivot.rotation.set(1.22, 0.18, -0.18);
+      const astrolabeMat = new THREE.MeshStandardMaterial({
+        color: ringColorHex,
+        emissive: new THREE.Color(ringColorHex),
+        emissiveIntensity: 0.3,
+        metalness: 0.82,
+        roughness: 0.25,
+      });
+      const mainRing = new THREE.Mesh(
+        new THREE.TorusGeometry(1.13, 0.0065, 10, 72),
+        astrolabeMat,
+      );
+      this.themeRingPivot.add(mainRing);
+
+      // 12 Zodiac star-nodes around the celestial ring; active zodiac node glows brightly
+      const starGeoNormal = new THREE.OctahedronGeometry(0.015, 0);
+      const starGeoActive = new THREE.OctahedronGeometry(0.032, 0);
+      const starMatNormal = new THREE.MeshBasicMaterial({
+        color: '#ffe89c',
+        transparent: true,
+        opacity: 0.72,
+      });
+      const starMatActive = new THREE.MeshBasicMaterial({
+        color: '#ffffff',
+      });
+
+      for (let i = 0; i < 12; i++) {
+        const angle = (i / 12) * Math.PI * 2;
+        const isActive = zodiacIndex === i;
+        const node = new THREE.Mesh(
+          isActive ? starGeoActive.clone() : starGeoNormal.clone(),
+          isActive ? starMatActive.clone() : starMatNormal.clone(),
+        );
+        node.position.set(Math.cos(angle) * 1.13, Math.sin(angle) * 1.13, 0);
+        this.themeRingPivot.add(node);
+      }
+      starGeoNormal.dispose();
+      starGeoActive.dispose();
+      starMatNormal.dispose();
+      starMatActive.dispose();
+    }
   }
 
   private populateInitialWorld() {
@@ -2083,6 +2311,52 @@ export class PocketWorldController {
         break;
     }
     this.targetPlanetQuat = target;
+  }
+
+  public setWorldTheme(themeId: WorldThemeId, syncPlanetName = true) {
+    const theme = WORLD_THEMES.find((t) => t.id === themeId);
+    if (!theme) return;
+
+    this.activeThemeId = theme.id;
+    this.terrain.setThemePalette(theme.terrain);
+    this.roomEnv.setThemeAtmosphere(
+      theme.skyTint,
+      theme.skyTintStrength,
+      theme.starBoost,
+      theme.glassTint,
+    );
+    this.rebuildThemeRing(theme.ringStyle, theme.ringColor, theme.zodiacIndex);
+
+    this.activeParticleType = theme.particleType;
+    if (theme.particleType === 'none') {
+      this.themeParticlesPoints.visible = false;
+      this.themeParticlesMat.opacity = 0;
+    } else {
+      this.themeParticlesPoints.visible = true;
+      this.themeParticlesMat.color.set(theme.particleColor);
+      const isAdditive =
+        theme.particleType === 'embers' ||
+        theme.particleType === 'gold' ||
+        theme.particleType === 'stars';
+      this.themeParticlesMat.blending = isAdditive
+        ? THREE.AdditiveBlending
+        : THREE.NormalBlending;
+      this.themeParticlesMat.size =
+        theme.particleType === 'snow'
+          ? 0.042
+          : theme.particleType === 'petals' || theme.particleType === 'leaves'
+            ? 0.052
+            : 0.046;
+      this.themeParticlesMat.opacity =
+        theme.particleType === 'snow' ? 0.85 : 0.82;
+      this.themeParticlesMat.needsUpdate = true;
+    }
+
+    this.onStateChange((prev) => ({
+      ...prev,
+      activeTheme: theme.id,
+      planetName: syncPlanetName ? theme.planetName : prev.planetName,
+    }));
   }
 
   public resetWorldView() {
@@ -4016,6 +4290,47 @@ export class PocketWorldController {
         const y = base.y + Math.cos(elapsed * 0.9 + i * 2.3) * 0.055;
         const z = base.z + Math.sin(elapsed * 1.3 + i * 0.9) * 0.055;
         posAttr.setXYZ(i, x, y, z);
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    // 14b. Animate Theme Rings & Atmosphere Particles (Snow, Petals, Leaves, Embers, Stars)
+    if (this.activeRingStyle === 'gold' || this.activeRingStyle === 'zodiac') {
+      this.themeRingPivot.rotation.z += dt * 0.14;
+    }
+    if (this.activeParticleType !== 'none' && this.themeParticlesPoints.visible) {
+      const posAttr = this.themeParticlesPoints.geometry.attributes.position;
+      for (let i = 0; i < this.themeParticleMeta.length; i++) {
+        const meta = this.themeParticleMeta[i];
+        const base = meta.basePos;
+        if (
+          this.activeParticleType === 'snow' ||
+          this.activeParticleType === 'petals' ||
+          this.activeParticleType === 'leaves'
+        ) {
+          const sway =
+            this.activeParticleType === 'snow' ? 0.06 : 0.11;
+          const fall = ((elapsed * 0.18 * meta.speed + meta.phase) % 1.0) * 1.2 - 0.6;
+          const x = base.x + Math.sin(elapsed * 1.3 + meta.phase) * sway;
+          const y = THREE.MathUtils.clamp(base.y * 0.65 - fall, -1.22, 1.22);
+          const z = base.z + Math.cos(elapsed * 1.1 + meta.phase) * sway;
+          posAttr.setXYZ(i, x, y, z);
+        } else if (this.activeParticleType === 'embers') {
+          const rise = ((elapsed * 0.25 * meta.speed + meta.phase) % 1.0) * 1.1 - 0.55;
+          const x = base.x + Math.sin(elapsed * 2.1 + meta.phase) * 0.08;
+          const y = THREE.MathUtils.clamp(base.y * 0.55 + rise, -1.22, 1.22);
+          const z = base.z + Math.cos(elapsed * 1.8 + meta.phase) * 0.08;
+          posAttr.setXYZ(i, x, y, z);
+        } else {
+          // 'gold' or 'stars': gentle orbital twinkle
+          const angle = elapsed * 0.18 * meta.speed;
+          const cosA = Math.cos(angle);
+          const sinA = Math.sin(angle);
+          const x = base.x * cosA - base.z * sinA;
+          const y = base.y + Math.sin(elapsed * 1.4 + meta.phase) * 0.04;
+          const z = base.x * sinA + base.z * cosA;
+          posAttr.setXYZ(i, x, y, z);
+        }
       }
       posAttr.needsUpdate = true;
     }

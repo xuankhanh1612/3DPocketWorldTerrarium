@@ -1,3 +1,5 @@
+import type { WorldThemeId } from './themes';
+
 export type ToolId =
   // Original Tools
   | 'tree'
@@ -51,6 +53,7 @@ export interface WorldState {
   dayCount: number;
   activeTool: ToolId;
   activeView: CameraViewId;
+  activeTheme: WorldThemeId;
   interactionMode: InteractionMode;
   autoRotate: boolean;
   zoomPercent: number;

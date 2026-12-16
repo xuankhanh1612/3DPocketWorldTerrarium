@@ -16,6 +16,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { WORLD_THEMES } from '../types/themes';
 import {
   CameraViewId,
   InteractionMode,
@@ -39,6 +40,7 @@ interface WorldNavigationDockProps {
   onSnapOrientation: (preset: PlanetOrientationPreset) => void;
   onSelectCameraView: (view: CameraViewId) => void;
   onResetView: () => void;
+  onOpenThemes: () => void;
 }
 
 interface HoldButtonProps {
@@ -158,6 +160,7 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
   onSnapOrientation,
   onSelectCameraView,
   onResetView,
+  onOpenThemes,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [anglesOpen, setAnglesOpen] = useState(false);
@@ -562,6 +565,31 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
             className="h-8 px-2.5 flex items-center gap-1 rounded-lg bg-[#f3ede2] border border-[#e2d7c5] text-[11px] font-semibold text-[#4a3e33] hover:bg-[#e8decb] hover:text-[#241c15] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <span>Reset</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAnglesOpen(false);
+              onOpenThemes();
+            }}
+            title="Chọn bộ Theme thế giới (4 Mùa, Ngũ Hành, Hệ Mặt Trời, Lễ Tết, 12 Con Giáp)"
+            aria-label="Open World Themes"
+            className="h-8 px-2.5 flex items-center gap-1.5 rounded-lg bg-[#f3ede2] border border-[#e2d7c5] text-[11px] font-semibold text-[#382f27] hover:bg-[#e8decb] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span
+              className="w-3 h-3 rounded-full border border-black/15 shrink-0"
+              style={{
+                background: (() => {
+                  const t =
+                    WORLD_THEMES.find((w) => w.id === worldState.activeTheme) ??
+                    WORLD_THEMES[0];
+                  return `linear-gradient(135deg, ${t.swatches[1]} 0%, ${t.swatches[0]} 55%, ${t.swatches[2]} 100%)`;
+                })(),
+              }}
+              aria-hidden="true"
+            />
+            <span>Theme</span>
           </button>
         </div>
 
