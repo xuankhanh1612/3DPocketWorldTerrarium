@@ -3,6 +3,7 @@ import {
   Anchor,
   ArrowDownToLine,
   ArrowUpFromLine,
+  Axis3d,
   Bird,
   Bug,
   Castle,
@@ -37,9 +38,11 @@ import {
 import { PocketWorldController } from './three/PocketWorldScene';
 import { WorldNavigationDock } from './components/WorldNavigationDock';
 import { ThemeBrowserModal } from './components/ThemeBrowserModal';
+import { SpaceCoordinatePanel } from './components/SpaceCoordinatePanel';
 import { WORLD_THEMES, WorldThemeId } from './types/themes';
 import {
   CameraViewId,
+  SpacePlanetConfig,
   TimeMode,
   TOOL_DEFINITIONS,
   ToolCategory,
@@ -160,6 +163,11 @@ export default function App() {
     tourActive: false,
     tourElapsed: 0,
     tourPhase: '',
+    spacePlanets: [],
+    focusedPlanetId: null,
+    showCoordinateAxes: false,
+    coordinatePlacementMode: false,
+    placementHeightY: 0,
     objectCounts: {
       houses: 4,
       trees: 22,
@@ -177,8 +185,31 @@ export default function App() {
   const [webglLost, setWebglLost] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [themesOpen, setThemesOpen] = useState(false);
+  const [coordinatesOpen, setCoordinatesOpen] = useState(false);
+  const [hoverCoord, setHoverCoord] = useState<{
+    x: number;
+    y: number;
+    z: number;
+  } | null>(null);
+  const [spaceDraft, setSpaceDraft] = useState<SpacePlanetConfig>({
+    name: 'Kepler X-01',
+    x: 3.4,
+    y: 1.2,
+    z: -1.8,
+    radius: 0.65,
+    themeId: 'saturn',
+    ringOverride: 'auto',
+    seed: 42,
+    spinSpeed: 0.35,
+    orbitOrigin: false,
+  });
+  const spaceDraftRef = useRef<SpacePlanetConfig>(spaceDraft);
   const [sidebarTooltip, setSidebarTooltip] =
     useState<SidebarTooltipData | null>(null);
+
+  useEffect(() => {
+    spaceDraftRef.current = spaceDraft;
+  }, [spaceDraft]);
 
   const showSidebarTooltip = (
     el: HTMLElement,
@@ -218,6 +249,34 @@ export default function App() {
 
     const controller = new PocketWorldController(container, setWorldState);
     controllerRef.current = controller;
+
+    controller.setCoordinateCallbacks(
+      (x, y, z) => {
+        const d = spaceDraftRef.current;
+        const theme =
+          WORLD_THEMES.find((t) => t.id === d.themeId) ?? WORLD_THEMES[0];
+        controller.createSpacePlanet(
+          {
+            ...d,
+            name: d.name.trim() || theme.planetName,
+            x,
+            y,
+            z,
+          },
+          false,
+        );
+        setSpaceDraft((prev) => ({
+          ...prev,
+          x,
+          y,
+          z,
+          seed: Math.floor(Math.random() * 900) + 1,
+        }));
+      },
+      (coord) => {
+        setHoverCoord(coord);
+      },
+    );
 
     const canvas = container.querySelector('canvas');
     const onContextLost = (e: Event) => {
@@ -280,6 +339,7 @@ export default function App() {
   const handleToggleTour = () => {
     setFiltersOpen(false);
     setThemesOpen(false);
+    setCoordinatesOpen(false);
     if (worldState.tourActive) {
       controllerRef.current?.stopTour();
     } else {
@@ -291,9 +351,103 @@ export default function App() {
     controllerRef.current?.setWorldTheme(themeId, syncName);
   };
 
+  const handleOpenCoordinates = () => {
+    setFiltersOpen(false);
+    setThemesOpen(false);
+    setCoordinatesOpen((prev) => {
+      const next = !prev;
+      if (next && !worldState.showCoordinateAxes) {
+        controllerRef.current?.setShowCoordinateAxes(true);
+      }
+      return next;
+    });
+  };
+
+  const handleTogglePlacementMode = (enabled: boolean, heightY?: number) => {
+    const theme =
+      WORLD_THEMES.find((t) => t.id === spaceDraft.themeId) ?? WORLD_THEMES[0];
+    controllerRef.current?.setCoordinatePlacementMode(
+      enabled,
+      heightY ?? spaceDraft.y,
+      spaceDraft.radius,
+      theme.swatches[0],
+    );
+  };
+
+  const handleDraftChange = (next: SpacePlanetConfig) => {
+    spaceDraftRef.current = next;
+    setSpaceDraft(next);
+    if (worldState.coordinatePlacementMode) {
+      const theme =
+        WORLD_THEMES.find((t) => t.id === next.themeId) ?? WORLD_THEMES[0];
+      controllerRef.current?.setCoordinatePlacementMode(
+        true,
+        next.y,
+        next.radius,
+        theme.swatches[0],
+      );
+    }
+  };
+
+  const handleCreateSampleConstellation = () => {
+    const ctrl = controllerRef.current;
+    if (!ctrl) return;
+    ctrl.createSpacePlanet(
+      {
+        name: 'Hành Hỏa',
+        x: 3.8,
+        y: 1.4,
+        z: -2.2,
+        radius: 0.62,
+        themeId: 'hoa',
+        ringOverride: 'auto',
+        seed: 17,
+        spinSpeed: 0.42,
+        orbitOrigin: false,
+      },
+      false,
+    );
+    ctrl.createSpacePlanet(
+      {
+        name: 'Sao Thổ',
+        x: -4.2,
+        y: 2.0,
+        z: -2.8,
+        radius: 0.78,
+        themeId: 'saturn',
+        ringOverride: 'saturn',
+        seed: 64,
+        spinSpeed: 0.28,
+        orbitOrigin: false,
+      },
+      false,
+    );
+    ctrl.createSpacePlanet(
+      {
+        name: 'Tinh Tú · Thìn',
+        x: 2.6,
+        y: -0.8,
+        z: 3.6,
+        radius: 0.72,
+        themeId: 'thin',
+        ringOverride: 'zodiac',
+        seed: 88,
+        spinSpeed: 0.35,
+        orbitOrigin: false,
+      },
+      false,
+    );
+    ctrl.frameWholeCoordinateSystem();
+  };
+
   const activeThemeDef =
     WORLD_THEMES.find((t) => t.id === worldState.activeTheme) ??
     WORLD_THEMES[0];
+
+  const focusedSpacePlanet = worldState.focusedPlanetId
+    ? worldState.spacePlanets.find((p) => p.id === worldState.focusedPlanetId) ??
+      null
+    : null;
 
   const orderedTools = TOOL_GROUPS.flatMap((group) =>
     TOOL_DEFINITIONS.filter((t) => t.category === group.category),
@@ -306,12 +460,36 @@ export default function App() {
         <div
           ref={mountRef}
           className={`w-full h-full ${
-            worldState.interactionMode === 'orbit'
-              ? 'cursor-move'
-              : 'cursor-grab active:cursor-grabbing'
+            worldState.coordinatePlacementMode
+              ? 'cursor-crosshair'
+              : worldState.interactionMode === 'orbit'
+                ? 'cursor-move'
+                : 'cursor-grab active:cursor-grabbing'
           }`}
           aria-label="Interactive 3D Pocket World Terrarium Planet"
         />
+
+        {/* Focused X,Y,Z Planet Banner */}
+        {!worldState.tourActive && !webglLost && focusedSpacePlanet && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-24px)] px-3 py-1.5 rounded-xl bg-[#faf5ec]/95 border border-[#d8cbb6] text-[#382f27] shadow-lg flex items-center gap-2.5">
+            <Axis3d className="w-3.5 h-3.5 text-[#4c6b3c] shrink-0" />
+            <span className="text-xs font-semibold text-[#2b221b] truncate">
+              {focusedSpacePlanet.name}
+            </span>
+            <span className="hidden sm:inline text-[11px] text-[#695b4c] font-mono-tabular whitespace-nowrap">
+              ({focusedSpacePlanet.x}, {focusedSpacePlanet.y},{' '}
+              {focusedSpacePlanet.z})
+            </span>
+            <button
+              type="button"
+              onClick={() => controllerRef.current?.focusSpacePlanet(null)}
+              className="px-2 py-1 rounded-lg bg-[#f3ede2] border border-[#d6c8b4] text-[11px] font-medium text-[#2b221b] hover:bg-[#e8decb] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Home className="w-3 h-3 shrink-0" />
+              <span>Về (0, 0, 0)</span>
+            </button>
+          </div>
+        )}
 
         {/* 3D Zoom & Rotation Navigation Dock */}
         {!worldState.tourActive && !webglLost && (
@@ -340,8 +518,45 @@ export default function App() {
             onResetView={() => controllerRef.current?.resetWorldView()}
             onOpenThemes={() => {
               setFiltersOpen(false);
+              setCoordinatesOpen(false);
               setThemesOpen(true);
             }}
+            onOpenCoordinates={handleOpenCoordinates}
+            coordinatesOpen={coordinatesOpen}
+          />
+        )}
+
+        {/* X, Y, Z Coordinate Space Planet Creator Panel */}
+        {!worldState.tourActive && !webglLost && (
+          <SpaceCoordinatePanel
+            isOpen={coordinatesOpen}
+            spacePlanets={worldState.spacePlanets}
+            focusedPlanetId={worldState.focusedPlanetId}
+            showCoordinateAxes={worldState.showCoordinateAxes}
+            coordinatePlacementMode={worldState.coordinatePlacementMode}
+            placementHeightY={worldState.placementHeightY}
+            hoverCoord={hoverCoord}
+            draft={spaceDraft}
+            onDraftChange={handleDraftChange}
+            onClose={() => setCoordinatesOpen(false)}
+            onToggleAxes={(visible) =>
+              controllerRef.current?.setShowCoordinateAxes(visible)
+            }
+            onTogglePlacementMode={handleTogglePlacementMode}
+            onCreatePlanet={(config) =>
+              controllerRef.current?.createSpacePlanet(config, true)
+            }
+            onUpdatePlanet={(id, patch) =>
+              controllerRef.current?.updateSpacePlanet(id, patch)
+            }
+            onRemovePlanet={(id) =>
+              controllerRef.current?.removeSpacePlanet(id)
+            }
+            onFocusPlanet={(id) => controllerRef.current?.focusSpacePlanet(id)}
+            onFrameAll={() =>
+              controllerRef.current?.frameWholeCoordinateSystem()
+            }
+            onCreateSampleConstellation={handleCreateSampleConstellation}
           />
         )}
 
@@ -411,6 +626,7 @@ export default function App() {
             onClick={() => {
               hideSidebarTooltip();
               setFiltersOpen(false);
+              setCoordinatesOpen(false);
               setThemesOpen(true);
             }}
             onMouseEnter={(e) =>
@@ -442,6 +658,52 @@ export default function App() {
             className="w-11 h-11 shrink-0 flex items-center justify-center rounded-xl bg-[#f3ede2] border border-[#e2d7c5] text-[#382f27] hover:bg-[#eae1d3] active:scale-95 transition-all cursor-pointer"
           >
             <Palette className="w-4 h-4 shrink-0 text-[#4c6b3c]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              hideSidebarTooltip();
+              handleOpenCoordinates();
+            }}
+            onMouseEnter={(e) =>
+              showSidebarTooltip(e.currentTarget, {
+                id: 'coordinates',
+                label: `Hệ toạ độ X, Y, Z (${worldState.spacePlanets.length})`,
+                category: 'Spacetime Meta',
+                description:
+                  'Tạo, di chuyển và quản lý các hành tinh mới tại bất kỳ toạ độ X, Y, Z nào',
+              })
+            }
+            onMouseLeave={() => hideSidebarTooltip('coordinates')}
+            onFocus={(e) =>
+              showSidebarTooltip(e.currentTarget, {
+                id: 'coordinates',
+                label: `Hệ toạ độ X, Y, Z (${worldState.spacePlanets.length})`,
+                category: 'Spacetime Meta',
+                description:
+                  'Tạo, di chuyển và quản lý các hành tinh mới tại bất kỳ toạ độ X, Y, Z nào',
+              })
+            }
+            onBlur={() => hideSidebarTooltip('coordinates')}
+            aria-label="Mở hệ toạ độ X, Y, Z"
+            aria-pressed={coordinatesOpen}
+            aria-describedby={
+              sidebarTooltip?.id === 'coordinates'
+                ? 'sidebar-button-tooltip'
+                : undefined
+            }
+            className={`w-11 h-11 shrink-0 flex items-center justify-center rounded-xl border active:scale-95 transition-all cursor-pointer ${
+              coordinatesOpen
+                ? 'bg-[#382f27] border-[#261f19] text-[#fcf8f0]'
+                : 'bg-[#f3ede2] border-[#e2d7c5] text-[#382f27] hover:bg-[#eae1d3]'
+            }`}
+          >
+            <Axis3d
+              className={`w-4 h-4 shrink-0 ${
+                coordinatesOpen ? 'text-[#a6cfa0]' : 'text-[#4c6b3c]'
+              }`}
+            />
           </button>
 
           <div className="w-8 h-px bg-[#e2d7c5] shrink-0" aria-hidden="true" />
@@ -800,6 +1062,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setFiltersOpen(false);
+              setCoordinatesOpen(false);
               setThemesOpen(true);
             }}
             className="h-11 px-3 shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-[#f3ede2] text-[#382f27] border border-[#e2d7c5] text-xs font-semibold cursor-pointer active:scale-95 transition-transform"
@@ -807,6 +1070,25 @@ export default function App() {
           >
             <Palette className="w-4 h-4 shrink-0 text-[#4c6b3c]" />
             <span>Themes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenCoordinates}
+            aria-pressed={coordinatesOpen}
+            className={`h-11 px-3 shrink-0 flex items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold cursor-pointer active:scale-95 transition-transform ${
+              coordinatesOpen
+                ? 'bg-[#382f27] border-[#261f19] text-[#fcf8f0]'
+                : 'bg-[#f3ede2] border-[#e2d7c5] text-[#382f27]'
+            }`}
+            aria-label="Mở hệ toạ độ X, Y, Z"
+          >
+            <Axis3d
+              className={`w-4 h-4 shrink-0 ${
+                coordinatesOpen ? 'text-[#a6cfa0]' : 'text-[#4c6b3c]'
+              }`}
+            />
+            <span>X,Y,Z</span>
           </button>
 
           <div

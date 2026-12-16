@@ -46,6 +46,32 @@ export type PlanetOrientationPreset =
 
 export type TimeMode = 'auto' | 'day' | 'twilight' | 'night';
 
+export type PlanetRingOverride =
+  | 'auto'
+  | 'none'
+  | 'saturn'
+  | 'ice'
+  | 'gold'
+  | 'zodiac';
+
+export interface SpacePlanetConfig {
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  themeId: WorldThemeId;
+  ringOverride: PlanetRingOverride;
+  seed: number;
+  spinSpeed: number;
+  orbitOrigin: boolean;
+}
+
+export interface SpacePlanetState extends SpacePlanetConfig {
+  id: string;
+  createdAt: number;
+}
+
 export interface WorldState {
   planetName: string;
   population: number;
@@ -68,6 +94,11 @@ export interface WorldState {
   tourActive: boolean;
   tourElapsed: number;
   tourPhase: string;
+  spacePlanets: SpacePlanetState[];
+  focusedPlanetId: string | null;
+  showCoordinateAxes: boolean;
+  coordinatePlacementMode: boolean;
+  placementHeightY: number;
   objectCounts: {
     houses: number;
     trees: number;

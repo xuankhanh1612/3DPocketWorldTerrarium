@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Axis3d,
   Box,
   ChevronDown,
   ChevronUp,
@@ -41,6 +42,8 @@ interface WorldNavigationDockProps {
   onSelectCameraView: (view: CameraViewId) => void;
   onResetView: () => void;
   onOpenThemes: () => void;
+  onOpenCoordinates: () => void;
+  coordinatesOpen?: boolean;
 }
 
 interface HoldButtonProps {
@@ -161,6 +164,8 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
   onSelectCameraView,
   onResetView,
   onOpenThemes,
+  onOpenCoordinates,
+  coordinatesOpen = false,
 }) => {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [anglesOpen, setAnglesOpen] = useState(false);
@@ -424,7 +429,7 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
           <div className="hidden sm:flex items-center gap-1.5 px-1.5">
             <input
               type="range"
-              min={75}
+              min={20}
               max={400}
               step={5}
               value={worldState.zoomPercent}
@@ -590,6 +595,34 @@ export const WorldNavigationDock: React.FC<WorldNavigationDockProps> = ({
               aria-hidden="true"
             />
             <span>Theme</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setAnglesOpen(false);
+              onOpenCoordinates();
+            }}
+            aria-pressed={coordinatesOpen}
+            title="Tạo hành tinh mới trong hệ toạ độ X, Y, Z"
+            aria-label="Mở trình tạo hành tinh hệ toạ độ X, Y, Z"
+            className={`h-8 px-2.5 flex items-center gap-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              coordinatesOpen
+                ? 'bg-[#382f27] border-[#261f19] text-[#fcf8f0]'
+                : 'bg-[#f3ede2] border-[#e2d7c5] text-[#382f27] hover:bg-[#e8decb]'
+            }`}
+          >
+            <Axis3d
+              className={`w-3.5 h-3.5 shrink-0 ${
+                coordinatesOpen ? 'text-[#a6cfa0]' : 'text-[#4c6b3c]'
+              }`}
+            />
+            <span className="font-mono-tabular">
+              X,Y,Z
+              {worldState.spacePlanets.length > 0
+                ? ` (${worldState.spacePlanets.length})`
+                : ''}
+            </span>
           </button>
         </div>
 

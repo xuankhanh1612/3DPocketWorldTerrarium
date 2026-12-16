@@ -9,10 +9,19 @@ import {
   CameraViewId,
   InteractionMode,
   PlanetOrientationPreset,
+  SpacePlanetConfig,
+  SpacePlanetState,
   TimeMode,
   ToolId,
   WorldState,
 } from '../types/world';
+import {
+  CoordinateGridHandles,
+  createCoordinateSpaceGrid,
+  createSpacePlanetEntity,
+  disposeHierarchy,
+  SpacePlanetEntity,
+} from './SpacePlanets';
 import { createRoomEnvTexture } from '../utils/textures';
 import {
   BalloonEntity,
@@ -56,7 +65,8 @@ const DEFAULT_ORB_POS = new THREE.Vector3(-1.12, 0.78, 4.35);
 const DEFAULT_ORB_LOOK = new THREE.Vector3(0.08, -0.22, 0.0);
 const DEFAULT_ZOOM_DIST = DEFAULT_ORB_POS.distanceTo(DEFAULT_ORB_LOOK);
 const MIN_ZOOM_DIST = 1.14;
-const MAX_ZOOM_DIST = 6.1;
+const MAX_ZOOM_DIST = 26.0;
+const SPACE_PLANETS_STORAGE_KEY = 'pocketworld_space_planets_v1';
 
 const _camForward = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
@@ -129,6 +139,19 @@ export class PocketWorldController {
   private balloons: BalloonEntity[] = [];
   private shootingStars: ShootingStarEntity[] = [];
   private sparkles: SparkleBurst[] = [];
+
+  // X,Y,Z Multi-Planet Coordinate System (Spacetime Space Chunks)
+  private spaceGroup!: THREE.Group;
+  private coordinateGrid!: CoordinateGridHandles;
+  private spacePlanets: SpacePlanetEntity[] = [];
+  private focusedPlanetId: string | null = null;
+  private showCoordinateAxes = false;
+  private coordinatePlacementMode = false;
+  private placementHeightY = 0;
+  private placementPreviewRadius = 0.65;
+  private placementPreviewColor = '#8ad16b';
+  private onCoordinatePick?: (x: number, y: number, z: number) => void;
+  private onCoordinateHover?: (coord: { x: number; y: number; z: number } | null) => void;
 
   private wellDirection = new THREE.Vector3(-0.16, 0.22, 0.96).normalize();
   private pastureCenter = new THREE.Vector3(-0.20, -0.15, 0.97).normalize();
@@ -292,6 +315,20 @@ export class PocketWorldController {
     this.cursorRing = new THREE.Mesh(ringGeo, ringMat);
     this.cursorRing.visible = false;
     this.planetRoot.add(this.cursorRing);
+
+    // 7. 3D X,Y,Z Cosmic Coordinate Grid & Multi-Planet Space Group
+    this.spaceGroup = new THREE.Group();
+    this.scene.add(this.spaceGroup);
+
+    const spaceRimLight = new THREE.DirectionalLight('#d8e8ff', 0.65);
+    spaceRimLight.position.set(6.5, 7.0, -5.5);
+    this.scene.add(spaceRimLight);
+
+    this.coordinateGrid = createCoordinateSpaceGrid();
+    this.coordinateGrid.group.visible = this.showCoordinateAxes;
+    this.spaceGroup.add(this.coordinateGrid.group);
+
+    this.loadSavedSpacePlanets();
   }
 
   private initCelestialBodies() {
@@ -2179,7 +2216,7 @@ export class PocketWorldController {
     const dist = this.camTargetPos.distanceTo(this.camTargetLook);
     const pct = THREE.MathUtils.clamp(
       Math.round((DEFAULT_ZOOM_DIST / Math.max(0.1, dist)) * 100),
-      75,
+      20,
       400,
     );
     if (pct !== this.lastReportedZoomPercent) {
@@ -2228,7 +2265,7 @@ export class PocketWorldController {
   public setZoomPercent(percent: number) {
     if (this.tourActive) return;
     this.introSpinActive = false;
-    const clampedPct = THREE.MathUtils.clamp(percent, 75, 400);
+    const clampedPct = THREE.MathUtils.clamp(percent, 20, 400);
     const zoomDir = _offsetVec
       .copy(this.camTargetPos)
       .sub(this.camTargetLook)
@@ -2359,12 +2396,282 @@ export class PocketWorldController {
     }));
   }
 
+  // =========================================================================
+  // X,Y,Z MULTI-PLANET SPACE COORDINATE SYSTEM
+  // =========================================================================
+
+  private loadSavedSpacePlanets() {
+    try {
+      const raw = window.localStorage.getItem(SPACE_PLANETS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed) {
+        if (
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.x === 'number' &&
+          typeof item.y === 'number' &&
+          typeof item.z === 'number'
+        ) {
+          const entity = createSpacePlanetEntity({
+            id: item.id,
+            name: String(item.name || 'Hành tinh mới'),
+            x: THREE.MathUtils.clamp(item.x, -12, 12),
+            y: THREE.MathUtils.clamp(item.y, -8, 8),
+            z: THREE.MathUtils.clamp(item.z, -12, 12),
+            radius: THREE.MathUtils.clamp(Number(item.radius) || 0.65, 0.25, 1.5),
+            themeId: item.themeId || 'saturn',
+            ringOverride: item.ringOverride || 'auto',
+            seed: Number(item.seed) || 1,
+            spinSpeed: Number(item.spinSpeed ?? 0.35),
+            orbitOrigin: Boolean(item.orbitOrigin),
+            createdAt: Number(item.createdAt) || Date.now(),
+          });
+          this.spacePlanets.push(entity);
+          this.spaceGroup.add(entity.rootGroup);
+        }
+      }
+      if (this.spacePlanets.length > 0) {
+        this.syncSpacePlanetsState();
+      }
+    } catch {
+      // Ignore invalid localStorage payload
+    }
+  }
+
+  private persistSpacePlanets() {
+    try {
+      const list = this.spacePlanets.map((e) => e.state);
+      window.localStorage.setItem(
+        SPACE_PLANETS_STORAGE_KEY,
+        JSON.stringify(list),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private syncSpacePlanetsState() {
+    const list = this.spacePlanets.map((e) => ({ ...e.state }));
+    this.onStateChange((prev) => ({
+      ...prev,
+      spacePlanets: list,
+      focusedPlanetId: this.focusedPlanetId,
+      showCoordinateAxes: this.showCoordinateAxes,
+      coordinatePlacementMode: this.coordinatePlacementMode,
+      placementHeightY: this.placementHeightY,
+    }));
+  }
+
+  public setCoordinateCallbacks(
+    onPick?: (x: number, y: number, z: number) => void,
+    onHover?: (coord: { x: number; y: number; z: number } | null) => void,
+  ) {
+    this.onCoordinatePick = onPick;
+    this.onCoordinateHover = onHover;
+  }
+
+  public setShowCoordinateAxes(visible: boolean) {
+    this.showCoordinateAxes = visible;
+    this.coordinateGrid.group.visible = visible;
+    if (!visible) {
+      this.coordinateGrid.updatePlacementPreview(false, 0, 0, 0, 0.5, '#ffffff');
+    }
+    this.syncSpacePlanetsState();
+  }
+
+  public setCoordinatePlacementMode(
+    enabled: boolean,
+    heightY = this.placementHeightY,
+    previewRadius = this.placementPreviewRadius,
+    previewColor = this.placementPreviewColor,
+  ) {
+    this.coordinatePlacementMode = enabled;
+    this.placementHeightY = THREE.MathUtils.clamp(heightY, -8, 8);
+    this.placementPreviewRadius = previewRadius;
+    this.placementPreviewColor = previewColor;
+    if (enabled && !this.showCoordinateAxes) {
+      this.showCoordinateAxes = true;
+      this.coordinateGrid.group.visible = true;
+    }
+    if (!enabled) {
+      this.coordinateGrid.updatePlacementPreview(false, 0, 0, 0, 0.5, '#ffffff');
+      this.onCoordinateHover?.(null);
+    }
+    this.syncSpacePlanetsState();
+  }
+
+  public createSpacePlanet(
+    config: SpacePlanetConfig,
+    autoFocus = true,
+  ): SpacePlanetState {
+    const state: SpacePlanetState = {
+      ...config,
+      id: `sp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      x: Number(THREE.MathUtils.clamp(config.x, -12, 12).toFixed(2)),
+      y: Number(THREE.MathUtils.clamp(config.y, -8, 8).toFixed(2)),
+      z: Number(THREE.MathUtils.clamp(config.z, -12, 12).toFixed(2)),
+      radius: Number(THREE.MathUtils.clamp(config.radius, 0.25, 1.5).toFixed(2)),
+      createdAt: Date.now(),
+    };
+
+    const entity = createSpacePlanetEntity(state);
+    this.spacePlanets.push(entity);
+    this.spaceGroup.add(entity.rootGroup);
+
+    if (!this.showCoordinateAxes) {
+      this.showCoordinateAxes = true;
+      this.coordinateGrid.group.visible = true;
+    }
+
+    this.persistSpacePlanets();
+    if (autoFocus) {
+      this.focusSpacePlanet(state.id);
+    } else {
+      this.syncSpacePlanetsState();
+    }
+    return state;
+  }
+
+  public updateSpacePlanet(id: string, patch: Partial<SpacePlanetConfig>) {
+    const entity = this.spacePlanets.find((e) => e.state.id === id);
+    if (!entity) return;
+
+    const prevX = entity.state.x;
+    const prevY = entity.state.y;
+    const prevZ = entity.state.z;
+
+    const nextState: SpacePlanetState = {
+      ...entity.state,
+      ...patch,
+      x:
+        patch.x !== undefined
+          ? Number(THREE.MathUtils.clamp(patch.x, -12, 12).toFixed(2))
+          : entity.state.x,
+      y:
+        patch.y !== undefined
+          ? Number(THREE.MathUtils.clamp(patch.y, -8, 8).toFixed(2))
+          : entity.state.y,
+      z:
+        patch.z !== undefined
+          ? Number(THREE.MathUtils.clamp(patch.z, -12, 12).toFixed(2))
+          : entity.state.z,
+      radius:
+        patch.radius !== undefined
+          ? Number(THREE.MathUtils.clamp(patch.radius, 0.25, 1.5).toFixed(2))
+          : entity.state.radius,
+    };
+
+    const needsRebuild =
+      patch.themeId !== undefined ||
+      patch.ringOverride !== undefined ||
+      patch.seed !== undefined;
+
+    if (needsRebuild) {
+      entity.rebuildVisuals(nextState);
+    } else {
+      entity.updateTransform(nextState);
+    }
+
+    if (this.focusedPlanetId === id) {
+      const dx = nextState.x - prevX;
+      const dy = nextState.y - prevY;
+      const dz = nextState.z - prevZ;
+      this.camTargetLook.set(nextState.x, nextState.y, nextState.z);
+      this.camTargetPos.x += dx;
+      this.camTargetPos.y += dy;
+      this.camTargetPos.z += dz;
+    }
+
+    this.persistSpacePlanets();
+    this.syncSpacePlanetsState();
+  }
+
+  public removeSpacePlanet(id: string) {
+    const idx = this.spacePlanets.findIndex((e) => e.state.id === id);
+    if (idx === -1) return;
+    const [removed] = this.spacePlanets.splice(idx, 1);
+    this.spaceGroup.remove(removed.rootGroup);
+    disposeHierarchy(removed.rootGroup);
+
+    if (this.focusedPlanetId === id) {
+      this.focusSpacePlanet(null);
+    }
+    this.persistSpacePlanets();
+    this.syncSpacePlanetsState();
+  }
+
+  public focusSpacePlanet(id: string | null) {
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+
+    for (const p of this.spacePlanets) {
+      p.setFocused(p.state.id === id);
+    }
+
+    if (id === null) {
+      this.focusedPlanetId = null;
+      this.applyCameraPreset('orb', false);
+      this.syncSpacePlanetsState();
+      return;
+    }
+
+    const target = this.spacePlanets.find((e) => e.state.id === id);
+    if (!target) {
+      this.focusedPlanetId = null;
+      this.syncSpacePlanetsState();
+      return;
+    }
+
+    this.focusedPlanetId = id;
+    const { x, y, z, radius } = target.state;
+    const frameDist = Math.max(1.85, radius * 2.85);
+    this.camTargetLook.set(x, y, z);
+    this.camTargetPos.set(
+      x - frameDist * 0.42,
+      y + frameDist * 0.36,
+      z + frameDist,
+    );
+    this.syncZoomState();
+    this.syncSpacePlanetsState();
+  }
+
+  public frameWholeCoordinateSystem() {
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+    this.focusedPlanetId = null;
+    for (const p of this.spacePlanets) {
+      p.setFocused(false);
+    }
+
+    let maxExtent = 3.6;
+    for (const p of this.spacePlanets) {
+      const dist = Math.hypot(p.state.x, p.state.y, p.state.z) + p.state.radius;
+      if (dist > maxExtent) maxExtent = dist;
+    }
+    const camDist = THREE.MathUtils.clamp(maxExtent * 1.48, 7.2, 23.5);
+    this.camTargetLook.set(0, 0, 0);
+    this.camTargetPos.set(-camDist * 0.48, camDist * 0.44, camDist * 0.88);
+    if (!this.showCoordinateAxes) {
+      this.showCoordinateAxes = true;
+      this.coordinateGrid.group.visible = true;
+    }
+    this.syncZoomState();
+    this.syncSpacePlanetsState();
+  }
+
   public resetWorldView() {
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
+    this.focusedPlanetId = null;
+    for (const p of this.spacePlanets) {
+      p.setFocused(false);
+    }
     this.angularVelocity.set(0, 0);
     this.targetPlanetQuat = new THREE.Quaternion();
     this.applyCameraPreset('orb', false);
+    this.syncSpacePlanetsState();
   }
 
   public applyCameraPreset(view: CameraViewId, immediate = false) {
@@ -3106,6 +3413,38 @@ export class PocketWorldController {
       return null;
     };
 
+    const getSpacePlanetHit = (e: PointerEvent): string | null => {
+      if (this.spacePlanets.length === 0) return null;
+      updateNDC(e);
+      raycaster.setFromCamera(pointerNDC, this.camera);
+      const targets = this.spacePlanets.flatMap((p) => p.hitMeshes);
+      if (targets.length === 0) return null;
+      const hits = raycaster.intersectObjects(targets, false);
+      if (hits.length > 0) {
+        const pid = hits[0].object.userData.spacePlanetId;
+        if (typeof pid === 'string') return pid;
+      }
+      return null;
+    };
+
+    const placementPlane = new THREE.Plane(UP_VEC, 0);
+    const planeIntersectPt = new THREE.Vector3();
+    const getGridPlaneHit = (
+      e: PointerEvent,
+    ): { x: number; y: number; z: number } | null => {
+      updateNDC(e);
+      raycaster.setFromCamera(pointerNDC, this.camera);
+      placementPlane.constant = -this.placementHeightY;
+      const hit = raycaster.ray.intersectPlane(placementPlane, planeIntersectPt);
+      if (!hit) return null;
+      if (Math.abs(hit.x) > 12.2 || Math.abs(hit.z) > 12.2) return null;
+      return {
+        x: Number(THREE.MathUtils.clamp(hit.x, -12, 12).toFixed(2)),
+        y: Number(this.placementHeightY.toFixed(2)),
+        z: Number(THREE.MathUtils.clamp(hit.z, -12, 12).toFixed(2)),
+      };
+    };
+
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
     };
@@ -3175,7 +3514,31 @@ export class PocketWorldController {
         return;
       }
 
-      if (this.interactionMode === 'spin' && !this.isDraggingOrbit) {
+      if (this.coordinatePlacementMode && !this.isDraggingOrbit) {
+        const gridPt = getGridPlaneHit(e);
+        if (gridPt && !this.isDraggingSpin) {
+          this.coordinateGrid.updatePlacementPreview(
+            true,
+            gridPt.x,
+            gridPt.y,
+            gridPt.z,
+            this.placementPreviewRadius,
+            this.placementPreviewColor,
+          );
+          this.onCoordinateHover?.(gridPt);
+        } else {
+          this.coordinateGrid.updatePlacementPreview(
+            false,
+            0,
+            0,
+            0,
+            this.placementPreviewRadius,
+            this.placementPreviewColor,
+          );
+          this.onCoordinateHover?.(null);
+        }
+        this.cursorRing.visible = false;
+      } else if (this.interactionMode === 'spin' && !this.isDraggingOrbit) {
         const hitDir = getTerrainHit(e);
         if (hitDir && !this.isDraggingSpin) {
           this.cursorRing.visible = true;
@@ -3232,15 +3595,22 @@ export class PocketWorldController {
       if (!this.isPointerDown) return;
       this.isPointerDown = false;
 
-      if (
-        !this.isDraggingSpin &&
-        !this.isDraggingOrbit &&
-        this.interactionMode === 'spin' &&
-        e.button === 0
-      ) {
-        const hitDir = getTerrainHit(e);
-        if (hitDir) {
-          this.handleSurfaceAction(hitDir);
+      if (!this.isDraggingSpin && !this.isDraggingOrbit && e.button === 0) {
+        if (this.coordinatePlacementMode) {
+          const gridPt = getGridPlaneHit(e);
+          if (gridPt) {
+            this.onCoordinatePick?.(gridPt.x, gridPt.y, gridPt.z);
+          }
+        } else {
+          const spaceHitId = getSpacePlanetHit(e);
+          if (spaceHitId) {
+            this.focusSpacePlanet(spaceHitId);
+          } else if (this.interactionMode === 'spin') {
+            const hitDir = getTerrainHit(e);
+            if (hitDir) {
+              this.handleSurfaceAction(hitDir);
+            }
+          }
         }
       }
       this.isDraggingSpin = false;
@@ -4335,6 +4705,36 @@ export class PocketWorldController {
       posAttr.needsUpdate = true;
     }
 
+    // 14c. Animate Custom X,Y,Z Space Planets (axial spin, moonlets, optional orbit around origin)
+    for (const sp of this.spacePlanets) {
+      sp.bodyGroup.rotation.y += dt * sp.state.spinSpeed;
+      sp.moonPivot.rotation.y += dt * 0.9;
+      sp.ringGroup.rotation.z += dt * 0.1;
+      if (sp.selectionRing.visible) {
+        sp.selectionRing.scale.setScalar(1.0 + Math.sin(elapsed * 4.0) * 0.03);
+      }
+      if (sp.state.orbitOrigin && sp.orbitRadiusXZ > 0.25) {
+        const prevX = sp.rootGroup.position.x;
+        const prevZ = sp.rootGroup.position.z;
+        const angularSpeed = (0.35 / Math.max(1.8, sp.orbitRadiusXZ)) * dt;
+        sp.orbitAngle += angularSpeed;
+        const nx = Math.cos(sp.orbitAngle) * sp.orbitRadiusXZ;
+        const nz = Math.sin(sp.orbitAngle) * sp.orbitRadiusXZ;
+        sp.rootGroup.position.x = nx;
+        sp.rootGroup.position.z = nz;
+        sp.state.x = Number(nx.toFixed(2));
+        sp.state.z = Number(nz.toFixed(2));
+        if (this.focusedPlanetId === sp.state.id && !this.isDraggingOrbit) {
+          const dx = nx - prevX;
+          const dz = nz - prevZ;
+          this.camTargetLook.x += dx;
+          this.camTargetLook.z += dz;
+          this.camTargetPos.x += dx;
+          this.camTargetPos.z += dz;
+        }
+      }
+    }
+
     // 15. Update Sparkle Bursts
     for (let i = this.sparkles.length - 1; i >= 0; i--) {
       const b = this.sparkles[i];
@@ -4604,6 +5004,13 @@ export class PocketWorldController {
   public dispose() {
     if (this.animFrameId !== null) {
       cancelAnimationFrame(this.animFrameId);
+    }
+    for (const sp of this.spacePlanets) {
+      disposeHierarchy(sp.rootGroup);
+    }
+    this.spacePlanets = [];
+    if (this.spaceGroup) {
+      disposeHierarchy(this.spaceGroup);
     }
     const cleanup = (this as unknown as { _cleanup?: () => void })._cleanup;
     if (cleanup) cleanup();
