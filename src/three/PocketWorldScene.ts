@@ -7,6 +7,7 @@ import {
 } from '../types/themes';
 import {
   CameraViewId,
+  CelestialFocusTarget,
   InteractionMode,
   PlanetOrientationPreset,
   SpacePlanetConfig,
@@ -78,11 +79,22 @@ import { createPlanetTerrain } from './PlanetTerrain';
 import { createRoomEnvironment } from './RoomEnvironment';
 
 const UP_VEC = new THREE.Vector3(0, 1, 0);
-const DEFAULT_ORB_POS = new THREE.Vector3(-1.12, 0.78, 4.35);
-const DEFAULT_ORB_LOOK = new THREE.Vector3(0.08, -0.22, 0.0);
-const DEFAULT_ZOOM_DIST = DEFAULT_ORB_POS.distanceTo(DEFAULT_ORB_LOOK);
+
+// True astronomical proportions relative to Earth's base radius (0.75 units = 6,371 km)
+const EARTH_RADIUS = 0.75;
+const MOON_RADIUS = EARTH_RADIUS * (1737.4 / 6371); // ≈ 0.20453
+const EARTH_MOON_DISTANCE = EARTH_RADIUS * (384400 / 6371); // ≈ 45.252
+const SUN_RADIUS = EARTH_RADIUS * (696340 / 6371); // ≈ 81.974
+const SUN_EARTH_DISTANCE = EARTH_RADIUS * (149597870 / 6371); // ≈ 17,610.8
+const EARTH_ORIGIN = new THREE.Vector3(SUN_EARTH_DISTANCE, 0, 0);
+
+const DEFAULT_ORB_OFFSET = new THREE.Vector3(-1.38, 0.76, 3.85);
+const DEFAULT_ORB_LOOK_OFFSET = new THREE.Vector3(0.0, -0.06, 0.0);
+const DEFAULT_ORB_POS = EARTH_ORIGIN.clone().add(DEFAULT_ORB_OFFSET);
+const DEFAULT_ORB_LOOK = EARTH_ORIGIN.clone().add(DEFAULT_ORB_LOOK_OFFSET);
+const DEFAULT_ZOOM_DIST = DEFAULT_ORB_OFFSET.distanceTo(DEFAULT_ORB_LOOK_OFFSET);
 const MIN_ZOOM_DIST = 1.14;
-const MAX_ZOOM_DIST = 26.0;
+const MAX_ZOOM_DIST = 44000.0;
 const SPACE_PLANETS_STORAGE_KEY = 'pocketworld_space_planets_v1';
 
 const _camForward = new THREE.Vector3();
@@ -113,6 +125,9 @@ export class PocketWorldController {
   private clock = new THREE.Clock();
 
   private roomEnv!: ReturnType<typeof createRoomEnvironment>;
+  private earthSystemGroup!: THREE.Group;
+  private earthAtmosphereMesh!: THREE.Mesh;
+  private earthAtmoMat!: THREE.MeshBasicMaterial;
   private planetRoot!: THREE.Group;
   private terrain!: ReturnType<typeof createPlanetTerrain>;
   private objectsGroup!: THREE.Group;
@@ -120,14 +135,20 @@ export class PocketWorldController {
   private atmosphereGroup!: THREE.Group;
   private effectsGroup!: THREE.Group;
 
-  // Celestial bodies & lighting
+  // Celestial bodies & lighting (True-scale Sun at 0,0,0 & proportional Moon around Earth)
   private roomWindowLight!: THREE.DirectionalLight;
   private roomAmbientLight!: THREE.AmbientLight;
   private roomHemiLight!: THREE.HemisphereLight;
-  private sunGroup!: THREE.Group;
+  private solarSunGroup!: THREE.Group;
+  private solarSunShaderMat!: THREE.ShaderMaterial;
+  private solarPointLight!: THREE.PointLight;
   private sunLight!: THREE.DirectionalLight;
+  private moonOrbitTiltGroup!: THREE.Group;
+  private moonOrbitGroup!: THREE.Group;
   private moonGroup!: THREE.Group;
   private moonLight!: THREE.DirectionalLight;
+  private moonOrbitAngle = -0.58;
+  private prevMoonWorldPos = new THREE.Vector3();
   private firefliesPoints!: THREE.Points;
   private firefliesMat!: THREE.PointsMaterial;
   private firefliesBasePositions: THREE.Vector3[] = [];
@@ -220,6 +241,7 @@ export class PocketWorldController {
   // Interaction & Inertia state
   private activeTool: ToolId = 'tree';
   private activeView: CameraViewId = 'orb';
+  private celestialFocus: CelestialFocusTarget = 'earth';
   private interactionMode: InteractionMode = 'spin';
   private autoRotate = false;
   private timeMode: TimeMode = 'auto';
@@ -279,6 +301,7 @@ export class PocketWorldController {
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
+      logarithmicDepthBuffer: true,
     });
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -293,19 +316,23 @@ export class PocketWorldController {
 
     this.scene = new THREE.Scene();
 
-    // Camera framed slightly above and to the left so the 30cm orb (3.0 units diameter)
-    // fills approximately 60% of the viewport height.
-    this.camera = new THREE.PerspectiveCamera(38, width / height, 0.08, 60);
+    // Far plane accommodates the full 1 AU solar system scale (SUN_EARTH_DISTANCE ≈ 17,610.8)
+    this.camera = new THREE.PerspectiveCamera(38, width / height, 0.08, 65000);
     this.applyCameraPreset('orb', true);
 
     const envMap = createRoomEnvTexture();
     this.scene.environment = envMap;
 
-    // 1. Domestic Room Environment (Windowsill, Linen Cloth, Succulent, Walnut Stand, Brass Collar, Glass Orb)
+    // 1. Open 360° Cosmic Sky Dome (Preserves Day / Twilight / Night colors & theme tints)
     this.roomEnv = createRoomEnvironment(envMap);
     this.scene.add(this.roomEnv.group);
 
-    // 2. Room Lighting (Warm evening window light + subdued interior fill)
+    // 2. Earth System Root placed at exact 1 AU distance from the Sun at (0, 0, 0)
+    this.earthSystemGroup = new THREE.Group();
+    this.earthSystemGroup.position.copy(EARTH_ORIGIN);
+    this.scene.add(this.earthSystemGroup);
+
+    // 3. Cosmic Day / Twilight / Night Lighting (local to Earth system so shadows stay razor sharp)
     this.roomAmbientLight = new THREE.AmbientLight('#f2e6dc', 0.55);
     this.scene.add(this.roomAmbientLight);
 
@@ -313,22 +340,37 @@ export class PocketWorldController {
     this.scene.add(this.roomHemiLight);
 
     this.roomWindowLight = new THREE.DirectionalLight('#ffdfb8', 1.35);
-    this.roomWindowLight.position.set(-4.8, 4.6, 3.8);
+    this.roomWindowLight.position.set(-3.2, 3.8, 3.4);
     this.roomWindowLight.castShadow = true;
     this.roomWindowLight.shadow.mapSize.set(2048, 2048);
     this.roomWindowLight.shadow.camera.near = 1.0;
-    this.roomWindowLight.shadow.camera.far = 15.0;
-    const d = 3.2;
+    this.roomWindowLight.shadow.camera.far = 12.0;
+    const d = 1.65;
     this.roomWindowLight.shadow.camera.left = -d;
     this.roomWindowLight.shadow.camera.right = d;
     this.roomWindowLight.shadow.camera.top = d;
     this.roomWindowLight.shadow.camera.bottom = -d;
     this.roomWindowLight.shadow.bias = -0.0005;
-    this.scene.add(this.roomWindowLight);
+    this.earthSystemGroup.add(this.roomWindowLight);
+    this.earthSystemGroup.add(this.roomWindowLight.target);
 
-    // 3. Suspended Faceted Planet Root (Centered inside the glass orb at (0,0,0))
+    // Subtle atmospheric rim halo around Earth (replaces indoor glass orb tinting)
+    this.earthAtmoMat = new THREE.MeshBasicMaterial({
+      color: '#a8d8ff',
+      side: THREE.BackSide,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+    });
+    this.earthAtmosphereMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.92, 32, 24),
+      this.earthAtmoMat,
+    );
+    this.earthSystemGroup.add(this.earthAtmosphereMesh);
+
+    // 4. Faceted Terrarium Earth Planet Root
     this.planetRoot = new THREE.Group();
-    this.scene.add(this.planetRoot);
+    this.earthSystemGroup.add(this.planetRoot);
 
     this.terrain = createPlanetTerrain();
     this.planetRoot.add(this.terrain.group);
@@ -348,16 +390,16 @@ export class PocketWorldController {
     this.snowPlowGroup = new THREE.Group();
     this.planetRoot.add(this.snowPlowGroup);
 
-    // 4. Celestial Bodies (Small glowing Sun & Pale Moon on opposing sides of curved path)
-    this.initCelestialBodies();
+    // 5. True-Scale Sun at (0, 0, 0) & True-Scale Moon Orbiting Earth's Axis
+    this.initSolarSystemSunAndMoon();
 
-    // 5. Drifting Fireflies inside the glass orb (for Twilight / Night mode)
+    // 6. Drifting Fireflies in Earth's atmosphere (for Twilight / Night mode)
     this.initFireflies();
 
-    // 5b. Theme 3D Rings & Atmosphere Particles
+    // 6b. Theme 3D Rings & Atmosphere Particles
     this.initThemeAtmosphere();
 
-    // 6. Surface Placement Cursor Ring
+    // 7. Surface Placement Cursor Ring
     const ringGeo = new THREE.RingGeometry(0.028, 0.036, 24);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
@@ -371,13 +413,15 @@ export class PocketWorldController {
     this.cursorRing.visible = false;
     this.planetRoot.add(this.cursorRing);
 
-    // 7. 3D X,Y,Z Cosmic Coordinate Grid & Multi-Planet Space Group
+    // 8. 3D X,Y,Z Cosmic Coordinate Grid & Multi-Planet Space Group (centered at Earth)
     this.spaceGroup = new THREE.Group();
+    this.spaceGroup.position.copy(EARTH_ORIGIN);
     this.scene.add(this.spaceGroup);
 
     const spaceRimLight = new THREE.DirectionalLight('#d8e8ff', 0.65);
     spaceRimLight.position.set(6.5, 7.0, -5.5);
-    this.scene.add(spaceRimLight);
+    this.earthSystemGroup.add(spaceRimLight);
+    this.earthSystemGroup.add(spaceRimLight.target);
 
     this.coordinateGrid = createCoordinateSpaceGrid();
     this.coordinateGrid.group.visible = this.showCoordinateAxes;
@@ -386,94 +430,189 @@ export class PocketWorldController {
     this.loadSavedSpacePlanets();
   }
 
-  private initCelestialBodies() {
-    // 1. Radiant Storybook Sun with Sculpted Sunbeam Crown & Astrolabe Ring
-    this.sunGroup = new THREE.Group();
+  private createSolarCoronaTexture(): THREE.CanvasTexture {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d')!;
+    const grad = ctx.createRadialGradient(128, 128, 6, 128, 128, 126);
+    grad.addColorStop(0.0, 'rgba(255, 253, 232, 1.0)');
+    grad.addColorStop(0.18, 'rgba(255, 232, 148, 0.88)');
+    grad.addColorStop(0.42, 'rgba(255, 174, 62, 0.42)');
+    grad.addColorStop(0.72, 'rgba(255, 108, 30, 0.12)');
+    grad.addColorStop(1.0, 'rgba(255, 80, 10, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
 
-    const sunCore = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(0.055, 2),
-      new THREE.MeshBasicMaterial({ color: '#fff5b8' }),
+  private initSolarSystemSunAndMoon() {
+    // 1. Monumental True-Scale Sun centered strictly at (0, 0, 0)
+    this.solarSunGroup = new THREE.Group();
+    this.solarSunGroup.position.set(0, 0, 0);
+    this.scene.add(this.solarSunGroup);
+
+    this.solarSunShaderMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+      },
+      vertexShader: `
+        varying vec3 vNormalPos;
+        varying vec3 vWorldNormal;
+        varying vec3 vWorldPos;
+        void main() {
+          vNormalPos = normalize(position);
+          vWorldNormal = normalize(mat3(modelMatrix) * normal);
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        varying vec3 vNormalPos;
+        varying vec3 vWorldNormal;
+        varying vec3 vWorldPos;
+
+        void main() {
+          vec3 p = vNormalPos * 7.5;
+          float n1 = sin(p.x * 2.1 + uTime * 0.45) * cos(p.y * 2.3 - uTime * 0.35) * sin(p.z * 2.0 + uTime * 0.4);
+          float n2 = sin(p.x * 5.2 - uTime * 0.7) * cos(p.y * 4.8 + uTime * 0.6) * sin(p.z * 5.4 - uTime * 0.5);
+          float plasma = clamp(0.55 + n1 * 0.28 + n2 * 0.16, 0.0, 1.0);
+
+          vec3 sunDeep = vec3(1.0, 0.48, 0.08);
+          vec3 sunMid = vec3(1.0, 0.78, 0.22);
+          vec3 sunHot = vec3(1.0, 0.97, 0.84);
+
+          vec3 col = mix(sunDeep, sunMid, smoothstep(0.15, 0.65, plasma));
+          col = mix(col, sunHot, smoothstep(0.62, 0.98, plasma));
+
+          vec3 viewDir = normalize(cameraPosition - vWorldPos);
+          float limb = max(dot(normalize(vWorldNormal), viewDir), 0.0);
+          float limbGlow = pow(limb, 0.35);
+          col = mix(vec3(1.0, 0.42, 0.08), col, 0.35 + limbGlow * 0.65);
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `,
+    });
+
+    const sunPhotosphere = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(SUN_RADIUS, 4),
+      this.solarSunShaderMat,
     );
-    this.sunGroup.add(sunCore);
+    this.solarSunGroup.add(sunPhotosphere);
 
-    // Inner & outer rotating sunbeam crowns (12 alternating long/short sculpted rays)
-    const rayCrown = new THREE.Group();
-    rayCrown.name = 'sunRayCrown';
-    const rayPrimaryMat = new THREE.MeshBasicMaterial({ color: '#ffd45c' });
-    const raySecondaryMat = new THREE.MeshBasicMaterial({ color: '#ffae36' });
-
-    const rayCount = 12;
-    for (let i = 0; i < rayCount; i++) {
-      const angle = (i / rayCount) * Math.PI * 2;
-      const isLong = i % 2 === 0;
-      const rayLen = isLong ? 0.036 : 0.024;
-      const rayRad = isLong ? 0.011 : 0.0085;
-      const rayGeo = new THREE.ConeGeometry(rayRad, rayLen, 4);
-      const ray = new THREE.Mesh(
-        rayGeo,
-        isLong ? rayPrimaryMat : raySecondaryMat,
-      );
-      const dist = 0.052 + rayLen * 0.45;
-      ray.position.set(Math.cos(angle) * dist, Math.sin(angle) * dist, 0);
-      ray.rotation.z = angle - Math.PI / 2;
-      rayCrown.add(ray);
-    }
-    this.sunGroup.add(rayCrown);
-
-    // Delicate tilted golden astrolabe ring around the Sun
-    const sunRing = new THREE.Mesh(
-      new THREE.TorusGeometry(0.086, 0.0016, 8, 36),
+    const sunChromosphere = new THREE.Mesh(
+      new THREE.SphereGeometry(SUN_RADIUS * 1.055, 48, 32),
       new THREE.MeshBasicMaterial({
-        color: '#ffe28a',
+        color: '#ff9d2e',
         transparent: true,
-        opacity: 0.65,
-      }),
-    );
-    sunRing.name = 'sunAstrolabeRing';
-    sunRing.rotation.set(0.65, 0.35, 0);
-    this.sunGroup.add(sunRing);
-
-    const sunHalo = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(0.098, 2),
-      new THREE.MeshBasicMaterial({
-        color: '#ffbe4f',
-        transparent: true,
-        opacity: 0.32,
+        opacity: 0.34,
+        side: THREE.BackSide,
+        blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
     );
-    this.sunGroup.add(sunHalo);
-    this.planetRoot.add(this.sunGroup);
+    this.solarSunGroup.add(sunChromosphere);
 
-    // Little sun directional light casting moving shadows across the planet
+    const coronaSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.createSolarCoronaTexture(),
+        color: '#fff4d2',
+        transparent: true,
+        opacity: 0.95,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    coronaSprite.scale.setScalar(SUN_RADIUS * 5.6);
+    this.solarSunGroup.add(coronaSprite);
+
+    // Subtle 1 AU ecliptic orbit ring around (0, 0, 0) passing through Earth
+    const earthOrbitGeo = new THREE.RingGeometry(
+      SUN_EARTH_DISTANCE - 48,
+      SUN_EARTH_DISTANCE + 48,
+      256,
+    );
+    earthOrbitGeo.rotateX(-Math.PI / 2);
+    const earthOrbitRing = new THREE.Mesh(
+      earthOrbitGeo,
+      new THREE.MeshBasicMaterial({
+        color: '#9fc8ff',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.22,
+        depthWrite: false,
+      }),
+    );
+    this.solarSunGroup.add(earthOrbitRing);
+
+    // Layer-1 PointLight at (0,0,0) (decay = 0) illuminates the Moon's true lunar phases from the Sun
+    this.solarPointLight = new THREE.PointLight('#fff6dc', 2.25, 0, 0);
+    this.solarPointLight.layers.set(1);
+    this.scene.add(this.solarPointLight);
+
+    // Shadow-casting Sunlight focused locally on Earth from the Sun's direction (-X)
     this.sunLight = new THREE.DirectionalLight('#fff0c2', 1.9);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(1024, 1024);
     this.sunLight.shadow.camera.near = 0.2;
-    this.sunLight.shadow.camera.far = 3.5;
+    this.sunLight.shadow.camera.far = 5.5;
     const sd = 1.05;
     this.sunLight.shadow.camera.left = -sd;
     this.sunLight.shadow.camera.right = sd;
     this.sunLight.shadow.camera.top = sd;
     this.sunLight.shadow.camera.bottom = -sd;
     this.sunLight.shadow.bias = -0.0008;
-    this.planetRoot.add(this.sunLight);
-    this.planetRoot.add(this.sunLight.target);
+    this.earthSystemGroup.add(this.sunLight);
+    this.earthSystemGroup.add(this.sunLight.target);
 
-    // 2. Detailed Cratered Moon with Lunar Mare Basins & Companion Starlets
+    // 2. True-Scale Moon (R = 0.20453) orbiting Earth's axis at exact distance (45.252)
+    this.moonOrbitTiltGroup = new THREE.Group();
+    this.moonOrbitTiltGroup.rotation.x = 0.09; // 5.14° real lunar orbital inclination
+    this.earthSystemGroup.add(this.moonOrbitTiltGroup);
+
+    const moonOrbitRingGeo = new THREE.RingGeometry(
+      EARTH_MOON_DISTANCE - 0.09,
+      EARTH_MOON_DISTANCE + 0.09,
+      192,
+    );
+    moonOrbitRingGeo.rotateX(-Math.PI / 2);
+    const moonOrbitRing = new THREE.Mesh(
+      moonOrbitRingGeo,
+      new THREE.MeshBasicMaterial({
+        color: '#b8d2ff',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.24,
+        depthWrite: false,
+      }),
+    );
+    this.moonOrbitTiltGroup.add(moonOrbitRing);
+
+    this.moonOrbitGroup = new THREE.Group();
+    this.moonOrbitGroup.rotation.y = this.moonOrbitAngle;
+    this.moonOrbitTiltGroup.add(this.moonOrbitGroup);
+
     this.moonGroup = new THREE.Group();
+    this.moonGroup.position.set(EARTH_MOON_DISTANCE, 0, 0);
+    this.moonOrbitGroup.add(this.moonGroup);
+
     const moonMat = new THREE.MeshStandardMaterial({
-      color: '#e8effc',
-      emissive: new THREE.Color('#8eabdc'),
-      emissiveIntensity: 0.55,
-      roughness: 0.72,
+      color: '#dfe6f2',
+      emissive: new THREE.Color('#2c3a54'),
+      emissiveIntensity: 0.24,
+      roughness: 0.86,
       flatShading: true,
     });
     const craterMat = new THREE.MeshStandardMaterial({
-      color: '#bccbe6',
-      emissive: new THREE.Color('#6b88b8'),
-      emissiveIntensity: 0.45,
-      roughness: 0.82,
+      color: '#aeb9cc',
+      emissive: new THREE.Color('#1f2a3f'),
+      emissiveIntensity: 0.22,
+      roughness: 0.92,
       flatShading: true,
     });
 
@@ -481,12 +620,14 @@ export class PocketWorldController {
     moonBody.name = 'moonBody';
 
     const moonMesh = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(0.052, 2),
+      new THREE.IcosahedronGeometry(MOON_RADIUS, 3),
       moonMat,
     );
+    moonMesh.layers.enable(1); // Receives true solar phase lighting from Sun at (0,0,0)
     moonBody.add(moonMesh);
 
-    // Sculpted rimmed craters & lunar basins on the Moon surface
+    // Scaled rimmed craters & mare basins proportional to MOON_RADIUS (0.20453)
+    const craterScale = MOON_RADIUS / 0.052;
     const craterSpecs: [number, number, number, number][] = [
       [0.35, 0.25, 0.9, 0.013],
       [-0.48, 0.38, 0.79, 0.0105],
@@ -495,62 +636,51 @@ export class PocketWorldController {
       [0.58, 0.42, -0.69, 0.012],
       [-0.25, 0.68, -0.69, 0.01],
       [0.12, -0.74, -0.66, 0.011],
+      [-0.78, 0.12, 0.61, 0.0095],
+      [0.64, -0.35, 0.68, 0.0108],
     ];
-    for (const [cx, cy, cz, cr] of craterSpecs) {
+    for (const [cx, cy, cz, crRaw] of craterSpecs) {
+      const cr = crRaw * craterScale;
       const dir = new THREE.Vector3(cx, cy, cz).normalize();
       const craterGroup = new THREE.Group();
-      craterGroup.position.copy(dir.clone().multiplyScalar(0.0505));
-      craterGroup.lookAt(dir.clone().multiplyScalar(0.15));
+      craterGroup.position.copy(dir.clone().multiplyScalar(MOON_RADIUS * 0.975));
+      craterGroup.lookAt(dir.clone().multiplyScalar(MOON_RADIUS * 2.5));
 
       const rim = new THREE.Mesh(
-        new THREE.TorusGeometry(cr, cr * 0.26, 6, 12),
+        new THREE.TorusGeometry(cr, cr * 0.24, 6, 14),
         craterMat,
       );
+      rim.layers.enable(1);
       const basin = new THREE.Mesh(
-        new THREE.CircleGeometry(cr * 0.85, 10),
+        new THREE.CircleGeometry(cr * 0.85, 12),
         craterMat,
       );
-      basin.position.z = -0.0008;
+      basin.position.z = -0.002;
+      basin.layers.enable(1);
       craterGroup.add(rim, basin);
       moonBody.add(craterGroup);
     }
     this.moonGroup.add(moonBody);
 
-    // Orbiting silver companion starlets around the Moon
-    const starletGroup = new THREE.Group();
-    starletGroup.name = 'moonStarlets';
-    const starletMat = new THREE.MeshBasicMaterial({ color: '#eef5ff' });
-    for (let i = 0; i < 3; i++) {
-      const angle = (i / 3) * Math.PI * 2;
-      const starlet = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.0055 - i * 0.001, 0),
-        starletMat,
-      );
-      starlet.position.set(
-        Math.cos(angle) * 0.078,
-        Math.sin(angle * 1.5) * 0.018,
-        Math.sin(angle) * 0.078,
-      );
-      starletGroup.add(starlet);
-    }
-    this.moonGroup.add(starletGroup);
-
     const moonHalo = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(0.076, 2),
+      new THREE.IcosahedronGeometry(MOON_RADIUS * 1.15, 2),
       new THREE.MeshBasicMaterial({
-        color: '#b5d0ff',
+        color: '#b8d2ff',
         transparent: true,
-        opacity: 0.24,
+        opacity: 0.14,
+        side: THREE.BackSide,
         depthWrite: false,
       }),
     );
     this.moonGroup.add(moonHalo);
-    this.planetRoot.add(this.moonGroup);
 
-    // Moon directional light to illuminate silver edges on terrain at night
+    this.moonGroup.updateMatrixWorld(true);
+    this.moonGroup.getWorldPosition(this.prevMoonWorldPos);
+
+    // Moon directional light to illuminate silver edges on Earth's terrain at night
     this.moonLight = new THREE.DirectionalLight('#b8d4ff', 0.0);
-    this.planetRoot.add(this.moonLight);
-    this.planetRoot.add(this.moonLight.target);
+    this.earthSystemGroup.add(this.moonLight);
+    this.earthSystemGroup.add(this.moonLight.target);
   }
 
   private initFireflies() {
@@ -2267,11 +2397,17 @@ export class PocketWorldController {
     this.onStateChange((prev) => ({ ...prev, autoRotate: enabled }));
   }
 
+  private getMinZoomDist(): number {
+    if (this.celestialFocus === 'moon') return 0.42;
+    if (this.celestialFocus === 'sun') return SUN_RADIUS * 1.38;
+    return MIN_ZOOM_DIST;
+  }
+
   private syncZoomState() {
     const dist = this.camTargetPos.distanceTo(this.camTargetLook);
     const pct = THREE.MathUtils.clamp(
       Math.round((DEFAULT_ZOOM_DIST / Math.max(0.1, dist)) * 100),
-      20,
+      1,
       400,
     );
     if (pct !== this.lastReportedZoomPercent) {
@@ -2308,7 +2444,7 @@ export class PocketWorldController {
     const dist = this.camTargetPos.distanceTo(this.camTargetLook);
     const nextDist = THREE.MathUtils.clamp(
       dist / factor,
-      MIN_ZOOM_DIST,
+      this.getMinZoomDist(),
       MAX_ZOOM_DIST,
     );
     this.camTargetPos
@@ -2320,14 +2456,14 @@ export class PocketWorldController {
   public setZoomPercent(percent: number) {
     if (this.tourActive) return;
     this.introSpinActive = false;
-    const clampedPct = THREE.MathUtils.clamp(percent, 20, 400);
+    const clampedPct = THREE.MathUtils.clamp(percent, 1, 400);
     const zoomDir = _offsetVec
       .copy(this.camTargetPos)
       .sub(this.camTargetLook)
       .normalize();
     const nextDist = THREE.MathUtils.clamp(
       DEFAULT_ZOOM_DIST / (clampedPct / 100),
-      MIN_ZOOM_DIST,
+      this.getMinZoomDist(),
       MAX_ZOOM_DIST,
     );
     this.camTargetPos
@@ -2344,8 +2480,8 @@ export class PocketWorldController {
     _spherical.theta -= deltaAzimuth;
     _spherical.phi = THREE.MathUtils.clamp(
       _spherical.phi - deltaPolar,
-      0.18,
-      Math.PI * 0.54,
+      0.1,
+      Math.PI - 0.1,
     );
     _offsetVec.setFromSpherical(_spherical);
     this.camTargetPos.copy(this.camTargetLook).add(_offsetVec);
@@ -2417,6 +2553,9 @@ export class PocketWorldController {
       theme.starBoost,
       theme.glassTint,
     );
+    if (this.earthAtmoMat) {
+      this.earthAtmoMat.color.set(theme.glassTint);
+    }
     this.rebuildThemeRing(theme.ringStyle, theme.ringColor, theme.zodiacIndex);
 
     this.activeParticleType = theme.particleType;
@@ -2633,7 +2772,11 @@ export class PocketWorldController {
       const dx = nextState.x - prevX;
       const dy = nextState.y - prevY;
       const dz = nextState.z - prevZ;
-      this.camTargetLook.set(nextState.x, nextState.y, nextState.z);
+      this.camTargetLook.set(
+        EARTH_ORIGIN.x + nextState.x,
+        EARTH_ORIGIN.y + nextState.y,
+        EARTH_ORIGIN.z + nextState.z,
+      );
       this.camTargetPos.x += dx;
       this.camTargetPos.y += dy;
       this.camTargetPos.z += dz;
@@ -2660,6 +2803,7 @@ export class PocketWorldController {
   public focusSpacePlanet(id: string | null) {
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
+    this.celestialFocus = 'earth';
 
     for (const p of this.spacePlanets) {
       p.setFocused(p.state.id === id);
@@ -2682,20 +2826,31 @@ export class PocketWorldController {
     this.focusedPlanetId = id;
     const { x, y, z, radius } = target.state;
     const frameDist = Math.max(1.85, radius * 2.85);
-    this.camTargetLook.set(x, y, z);
+    this.snapFromFarJump(
+      EARTH_ORIGIN.x + x,
+      EARTH_ORIGIN.y + y,
+      EARTH_ORIGIN.z + z,
+    );
+    this.camTargetLook.set(
+      EARTH_ORIGIN.x + x,
+      EARTH_ORIGIN.y + y,
+      EARTH_ORIGIN.z + z,
+    );
     this.camTargetPos.set(
-      x - frameDist * 0.42,
-      y + frameDist * 0.36,
-      z + frameDist,
+      EARTH_ORIGIN.x + x - frameDist * 0.42,
+      EARTH_ORIGIN.y + y + frameDist * 0.36,
+      EARTH_ORIGIN.z + z + frameDist,
     );
     this.syncZoomState();
     this.syncSpacePlanetsState();
+    this.onStateChange((prev) => ({ ...prev, celestialFocus: 'earth' }));
   }
 
   public frameWholeCoordinateSystem() {
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
     this.focusedPlanetId = null;
+    this.celestialFocus = 'earth';
     for (const p of this.spacePlanets) {
       p.setFocused(false);
     }
@@ -2706,14 +2861,20 @@ export class PocketWorldController {
       if (dist > maxExtent) maxExtent = dist;
     }
     const camDist = THREE.MathUtils.clamp(maxExtent * 1.48, 7.2, 23.5);
-    this.camTargetLook.set(0, 0, 0);
-    this.camTargetPos.set(-camDist * 0.48, camDist * 0.44, camDist * 0.88);
+    this.snapFromFarJump(EARTH_ORIGIN.x, EARTH_ORIGIN.y, EARTH_ORIGIN.z);
+    this.camTargetLook.copy(EARTH_ORIGIN);
+    this.camTargetPos.set(
+      EARTH_ORIGIN.x - camDist * 0.48,
+      EARTH_ORIGIN.y + camDist * 0.44,
+      EARTH_ORIGIN.z + camDist * 0.88,
+    );
     if (!this.showCoordinateAxes) {
       this.showCoordinateAxes = true;
       this.coordinateGrid.group.visible = true;
     }
     this.syncZoomState();
     this.syncSpacePlanetsState();
+    this.onStateChange((prev) => ({ ...prev, celestialFocus: 'earth' }));
   }
 
   // ==================== MULTIPLAYER COZY SNOW PLOW ====================
@@ -3083,11 +3244,89 @@ export class PocketWorldController {
     );
   }
 
+  private snapFromFarJump(targetX: number, targetY: number, targetZ: number) {
+    const dest = _offsetVec.set(targetX, targetY, targetZ);
+    if (this.camCurrentLook.distanceTo(dest) > 45) {
+      const offset = this.camCurrentPos.clone().sub(this.camCurrentLook);
+      if (offset.length() > 80) {
+        offset.set(-16, 8, 32);
+      }
+      this.camCurrentLook.copy(dest);
+      this.camCurrentPos.copy(dest).add(offset);
+    }
+  }
+
+  public focusCelestialBody(target: CelestialFocusTarget) {
+    if (this.tourActive) this.stopTour();
+    this.introSpinActive = false;
+    this.focusedPlanetId = null;
+    for (const p of this.spacePlanets) {
+      p.setFocused(false);
+    }
+    this.celestialFocus = target;
+
+    if (target === 'earth') {
+      this.applyCameraPreset(this.activeView, false);
+      this.onStateChange((prev) => ({ ...prev, celestialFocus: 'earth' }));
+      return;
+    }
+
+    if (target === 'moon') {
+      this.moonGroup.updateMatrixWorld(true);
+      const moonPos = new THREE.Vector3();
+      this.moonGroup.getWorldPosition(moonPos);
+      this.prevMoonWorldPos.copy(moonPos);
+      this.snapFromFarJump(moonPos.x, moonPos.y, moonPos.z);
+      this.camTargetLook.copy(moonPos);
+      this.camTargetPos.copy(moonPos).add(new THREE.Vector3(-0.62, 0.26, 0.92));
+    } else if (target === 'sun') {
+      this.snapFromFarJump(0, 0, 0);
+      this.camTargetLook.set(0, 0, 0);
+      this.camTargetPos.set(160, 110, 290);
+    } else if (target === 'earth_moon') {
+      this.moonGroup.updateMatrixWorld(true);
+      const moonPos = new THREE.Vector3();
+      this.moonGroup.getWorldPosition(moonPos);
+      const mid = EARTH_ORIGIN.clone().add(moonPos).multiplyScalar(0.5);
+      const axis = moonPos.clone().sub(EARTH_ORIGIN).normalize();
+      const perp = new THREE.Vector3().crossVectors(axis, UP_VEC).normalize();
+      if (perp.lengthSq() < 1e-4) perp.set(0, 0, 1);
+      this.snapFromFarJump(mid.x, mid.y, mid.z);
+      this.camTargetLook.copy(mid);
+      this.camTargetPos
+        .copy(mid)
+        .addScaledVector(perp, 88)
+        .add(new THREE.Vector3(0, 32, 0));
+    } else if (target === 'solar_system') {
+      const center = new THREE.Vector3(SUN_EARTH_DISTANCE * 0.45, 0, 0);
+      this.camTargetLook.copy(center);
+      this.camTargetPos.set(
+        SUN_EARTH_DISTANCE * 0.48,
+        11800,
+        28500,
+      );
+      if (this.camCurrentLook.distanceTo(center) < 1000) {
+        this.camCurrentLook.copy(center);
+        this.camCurrentPos.set(SUN_EARTH_DISTANCE * 0.48, 4200, 11000);
+      }
+    }
+
+    this.syncZoomState();
+    this.onStateChange((prev) => ({
+      ...prev,
+      celestialFocus: target,
+      focusedPlanetId: null,
+    }));
+  }
+
   public focusBoss() {
     if (!this.bossEntity) return;
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
     this.focusedPlanetId = null;
+    if (this.celestialFocus !== 'earth') {
+      this.focusCelestialBody('earth');
+    }
 
     const camDir = this.camTargetPos
       .clone()
@@ -3110,6 +3349,9 @@ export class PocketWorldController {
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
     this.focusedPlanetId = null;
+    if (this.celestialFocus !== 'earth') {
+      this.focusCelestialBody('earth');
+    }
 
     // Orient the planet so the selected snow plow faces the camera
     const camDir = this.camTargetPos
@@ -3157,6 +3399,7 @@ export class PocketWorldController {
     if (this.tourActive) this.stopTour();
     this.introSpinActive = false;
     this.focusedPlanetId = null;
+    this.celestialFocus = 'earth';
     for (const p of this.spacePlanets) {
       p.setFocused(false);
     }
@@ -3164,26 +3407,48 @@ export class PocketWorldController {
     this.targetPlanetQuat = new THREE.Quaternion();
     this.applyCameraPreset('orb', false);
     this.syncSpacePlanetsState();
+    this.onStateChange((prev) => ({ ...prev, celestialFocus: 'earth' }));
   }
 
   public applyCameraPreset(view: CameraViewId, immediate = false) {
     this.activeView = view;
+    this.celestialFocus = 'earth';
+    if (!immediate) {
+      this.snapFromFarJump(EARTH_ORIGIN.x, EARTH_ORIGIN.y, EARTH_ORIGIN.z);
+    }
+
     if (view === 'orb') {
-      // Slightly above and to the left, orb filling ~60% of image height
       this.camTargetPos.copy(DEFAULT_ORB_POS);
       this.camTargetLook.copy(DEFAULT_ORB_LOOK);
     } else if (view === 'surface') {
-      // Low horizon-skimming view across coastal beach, sea, and hills
-      this.camTargetPos.set(0.62, 0.22, 1.44);
-      this.camTargetLook.set(-0.12, 0.24, 0.62);
+      this.camTargetPos.set(
+        EARTH_ORIGIN.x + 0.62,
+        EARTH_ORIGIN.y + 0.22,
+        EARTH_ORIGIN.z + 1.44,
+      );
+      this.camTargetLook.set(
+        EARTH_ORIGIN.x - 0.12,
+        EARTH_ORIGIN.y + 0.24,
+        EARTH_ORIGIN.z + 0.62,
+      );
     } else if (view === 'orbit') {
-      // Centered close planetary view for sculpting & building
-      this.camTargetPos.set(0.0, 0.32, 2.58);
-      this.camTargetLook.set(0.0, 0.0, 0.0);
+      this.camTargetPos.set(
+        EARTH_ORIGIN.x,
+        EARTH_ORIGIN.y + 0.32,
+        EARTH_ORIGIN.z + 2.58,
+      );
+      this.camTargetLook.copy(EARTH_ORIGIN);
     } else if (view === 'village') {
-      // Intimate village-level view inspecting roof tiles, chimney rims, fence rails, and sails
-      this.camTargetPos.set(-0.26, 0.34, 1.42);
-      this.camTargetLook.set(-0.16, 0.18, 0.74);
+      this.camTargetPos.set(
+        EARTH_ORIGIN.x - 0.26,
+        EARTH_ORIGIN.y + 0.34,
+        EARTH_ORIGIN.z + 1.42,
+      );
+      this.camTargetLook.set(
+        EARTH_ORIGIN.x - 0.16,
+        EARTH_ORIGIN.y + 0.18,
+        EARTH_ORIGIN.z + 0.74,
+      );
     }
 
     if (immediate) {
@@ -3194,7 +3459,11 @@ export class PocketWorldController {
     }
 
     this.syncZoomState();
-    this.onStateChange((prev) => ({ ...prev, activeView: view }));
+    this.onStateChange((prev) => ({
+      ...prev,
+      activeView: view,
+      celestialFocus: 'earth',
+    }));
   }
 
   private clearPreviousTourSpawns() {
@@ -3216,6 +3485,7 @@ export class PocketWorldController {
     this.clearPreviousTourSpawns();
     this.tourActive = true;
     this.introSpinActive = false;
+    this.celestialFocus = 'earth';
     this.tourElapsed = 0;
     this.tourStartTimeMs = performance.now();
     this.lastReportedTourRemaining = 30;
@@ -3231,8 +3501,16 @@ export class PocketWorldController {
     this.timeOfDay = 0.22;
     this.tourCursorDir.set(-0.16, 0.22, 0.96).normalize();
 
-    this.camTargetPos.set(-0.85, 0.65, 4.15);
-    this.camTargetLook.set(0.0, -0.10, 0.0);
+    this.camTargetPos.set(
+      EARTH_ORIGIN.x - 0.85,
+      EARTH_ORIGIN.y + 0.65,
+      EARTH_ORIGIN.z + 4.15,
+    );
+    this.camTargetLook.set(
+      EARTH_ORIGIN.x,
+      EARTH_ORIGIN.y - 0.1,
+      EARTH_ORIGIN.z,
+    );
     this.camCurrentPos.copy(this.camTargetPos);
     this.camCurrentLook.copy(this.camTargetLook);
     this.camera.position.copy(this.camCurrentPos);
@@ -3244,6 +3522,7 @@ export class PocketWorldController {
       tourActive: true,
       tourElapsed: 0,
       tourPhase: 'Act I: Full Globe Orbit',
+      celestialFocus: 'earth',
     }));
   }
 
@@ -3807,23 +4086,27 @@ export class PocketWorldController {
         this.spawnShootingStar(new THREE.Vector3(0.25, 0.48, 0.84).normalize());
       }
     } else {
-      // 0:28.5 – 0:30.0 | Grand Finale Pull-Back to Full Glass Orb Hero Framing
+      // 0:28.5 – 0:30.0 | Grand Finale Pull-Back to Full Hero Framing
       this.cursorRing.visible = false;
       const p = smoothstep((t - 28.5) / 1.5);
       this.timeOfDay = THREE.MathUtils.lerp(0.80, 0.82, p);
       const yaw = THREE.MathUtils.lerp(-0.06, 0.0, p);
       this.planetRoot.quaternion.setFromAxisAngle(UP_VEC, yaw);
       this.camTargetPos.set(
-        THREE.MathUtils.lerp(-0.35, -1.12, p),
-        THREE.MathUtils.lerp(0.48, 0.78, p),
-        THREE.MathUtils.lerp(2.95, 4.35, p),
+        THREE.MathUtils.lerp(-0.35, DEFAULT_ORB_OFFSET.x, p),
+        THREE.MathUtils.lerp(0.48, DEFAULT_ORB_OFFSET.y, p),
+        THREE.MathUtils.lerp(2.95, DEFAULT_ORB_OFFSET.z, p),
       );
       this.camTargetLook.set(
-        THREE.MathUtils.lerp(-0.02, 0.08, p),
-        THREE.MathUtils.lerp(0.05, -0.22, p),
-        THREE.MathUtils.lerp(0.25, 0.0, p),
+        THREE.MathUtils.lerp(-0.02, DEFAULT_ORB_LOOK_OFFSET.x, p),
+        THREE.MathUtils.lerp(0.05, DEFAULT_ORB_LOOK_OFFSET.y, p),
+        THREE.MathUtils.lerp(0.25, DEFAULT_ORB_LOOK_OFFSET.z, p),
       );
     }
+
+    // Anchor tour camera coordinates around Earth's 1 AU origin
+    this.camTargetPos.add(EARTH_ORIGIN);
+    this.camTargetLook.add(EARTH_ORIGIN);
   }
 
   private syncWorldStats() {
@@ -3926,14 +4209,16 @@ export class PocketWorldController {
     ): { x: number; y: number; z: number } | null => {
       updateNDC(e);
       raycaster.setFromCamera(pointerNDC, this.camera);
-      placementPlane.constant = -this.placementHeightY;
+      placementPlane.constant = -(EARTH_ORIGIN.y + this.placementHeightY);
       const hit = raycaster.ray.intersectPlane(placementPlane, planeIntersectPt);
       if (!hit) return null;
-      if (Math.abs(hit.x) > 12.2 || Math.abs(hit.z) > 12.2) return null;
+      const localX = hit.x - EARTH_ORIGIN.x;
+      const localZ = hit.z - EARTH_ORIGIN.z;
+      if (Math.abs(localX) > 12.2 || Math.abs(localZ) > 12.2) return null;
       return {
-        x: Number(THREE.MathUtils.clamp(hit.x, -12, 12).toFixed(2)),
+        x: Number(THREE.MathUtils.clamp(localX, -12, 12).toFixed(2)),
         y: Number(this.placementHeightY.toFixed(2)),
-        z: Number(THREE.MathUtils.clamp(hit.z, -12, 12).toFixed(2)),
+        z: Number(THREE.MathUtils.clamp(localZ, -12, 12).toFixed(2)),
       };
     };
 
@@ -4118,9 +4403,10 @@ export class PocketWorldController {
         .sub(this.camTargetLook)
         .normalize();
       const dist = this.camTargetPos.distanceTo(this.camTargetLook);
+      const scaleFactor = Math.exp(e.deltaY * 0.0011);
       const nextDist = THREE.MathUtils.clamp(
-        dist + e.deltaY * 0.0022,
-        MIN_ZOOM_DIST,
+        dist * scaleFactor,
+        this.getMinZoomDist(),
         MAX_ZOOM_DIST,
       );
       this.camTargetPos
@@ -4377,13 +4663,38 @@ export class PocketWorldController {
 
     this.syncRotationState();
 
-    // 3. Smooth Camera Interpolation
-    this.camCurrentPos.lerp(this.camTargetPos, 1.0 - Math.exp(-dt * 4.5));
-    this.camCurrentLook.lerp(this.camTargetLook, 1.0 - Math.exp(-dt * 4.5));
+    // 3. Orbit True-Scale Moon around Earth's axis (r = 45.252) & animate Sun shader
+    this.solarSunShaderMat.uniforms.uTime.value = elapsed;
+    this.solarSunGroup.rotation.y = elapsed * 0.025;
+
+    this.moonOrbitAngle += dt * 0.085;
+    this.moonOrbitGroup.rotation.y = this.moonOrbitAngle;
+    this.moonOrbitGroup.updateMatrixWorld(true);
+    const moonBody = this.moonGroup.getObjectByName('moonBody');
+    if (moonBody) {
+      // Tidally gentle spin matching orbital revolution
+      moonBody.rotation.y = elapsed * 0.06;
+    }
+
+    const moonWorldPos = new THREE.Vector3();
+    this.moonGroup.getWorldPosition(moonWorldPos);
+    if (this.celestialFocus === 'moon') {
+      const moonDelta = moonWorldPos.clone().sub(this.prevMoonWorldPos);
+      this.camTargetLook.add(moonDelta);
+      this.camTargetPos.add(moonDelta);
+      this.camCurrentLook.add(moonDelta);
+      this.camCurrentPos.add(moonDelta);
+    }
+    this.prevMoonWorldPos.copy(moonWorldPos);
+
+    // 4. Smooth Camera Interpolation
+    const camLerp = 1.0 - Math.exp(-dt * 5.8);
+    this.camCurrentPos.lerp(this.camTargetPos, camLerp);
+    this.camCurrentLook.lerp(this.camTargetLook, camLerp);
     this.camera.position.copy(this.camCurrentPos);
     this.camera.lookAt(this.camCurrentLook);
 
-    // 4. Compute Day / Blue Twilight / Night factors from timeOfDay (0..1)
+    // 5. Compute Day / Blue Twilight / Night factors from timeOfDay (0..1)
     const t = this.timeOfDay;
     let dayFactor = 0;
     let twilightFactor = 0;
@@ -4407,61 +4718,46 @@ export class PocketWorldController {
       dayFactor = p;
     }
 
-    // 5. Orbit the Little Sun & Pale Moon on opposing sides of a tilted curved path
-    const orbitAngle = (t - 0.22) * Math.PI * 2;
-    const orbitRadius = 1.24; // Inside the 1.50 glass orb
-    const sunPos = new THREE.Vector3(
-      Math.sin(orbitAngle) * orbitRadius,
-      Math.cos(orbitAngle) * orbitRadius * 0.72 + 0.12,
-      Math.cos(orbitAngle) * orbitRadius * 0.68,
-    );
-    const moonPos = sunPos.clone().negate();
+    // 6. Position Sun shadow light from true Sun direction (-1, 0, 0) & Moon light from orbiting Moon
+    const sunElev = THREE.MathUtils.lerp(0.82, 0.28, twilightFactor);
+    this.sunLight.position.set(-2.2, sunElev, 0.65);
 
-    this.sunGroup.position.copy(sunPos);
-    this.sunGroup.lookAt(0, 0, 0);
-    const sunRayCrown = this.sunGroup.getObjectByName('sunRayCrown');
-    if (sunRayCrown) {
-      sunRayCrown.rotation.z = elapsed * 0.45;
-    }
-    const sunAstrolabeRing = this.sunGroup.getObjectByName('sunAstrolabeRing');
-    if (sunAstrolabeRing) {
-      sunAstrolabeRing.rotation.x = 0.65 + Math.sin(elapsed * 0.8) * 0.25;
-      sunAstrolabeRing.rotation.y = elapsed * 0.6;
-    }
+    const moonDirFromEarth = moonWorldPos
+      .clone()
+      .sub(EARTH_ORIGIN)
+      .normalize();
+    this.moonLight.position.copy(moonDirFromEarth).multiplyScalar(2.8);
 
-    this.sunLight.position.copy(sunPos);
-    this.moonGroup.position.copy(moonPos);
-    const moonBody = this.moonGroup.getObjectByName('moonBody');
-    if (moonBody) {
-      moonBody.rotation.y = elapsed * 0.22;
-    }
-    const moonStarlets = this.moonGroup.getObjectByName('moonStarlets');
-    if (moonStarlets) {
-      moonStarlets.rotation.y = -elapsed * 0.65;
-      moonStarlets.rotation.z = Math.sin(elapsed * 0.9) * 0.18;
-    }
-    this.moonLight.position.copy(moonPos);
-
-    // Update lighting intensities for Day, Blue Twilight, and Night
-    this.sunLight.intensity = 1.95 * dayFactor + 0.75 * twilightFactor;
+    // Update lighting intensities for Day, Blue Twilight, and Night (preserving classic cozy look)
+    this.sunLight.intensity = 1.95 * dayFactor + 0.78 * twilightFactor;
     this.sunLight.color.setRGB(
       1.0,
       THREE.MathUtils.lerp(0.95, 0.68, twilightFactor),
       THREE.MathUtils.lerp(0.78, 0.45, twilightFactor),
     );
 
-    // Moon illuminates silver edges on terrain at night
+    // Moon illuminates silver edges on Earth terrain at night from its true orbital direction
     this.moonLight.intensity = 1.35 * nightFactor + 0.45 * twilightFactor;
 
-    // Room evening window light & interior fill darken in Night mode
+    // Cosmic key & ambient lights preserve bright Day, golden Twilight, and starry Night readability
     this.roomWindowLight.intensity =
       1.35 * dayFactor + 0.65 * twilightFactor + 0.18 * nightFactor;
     this.roomAmbientLight.intensity =
       0.55 * dayFactor + 0.38 * twilightFactor + 0.22 * nightFactor;
     this.roomHemiLight.intensity =
       0.52 * dayFactor + 0.44 * twilightFactor + 0.28 * nightFactor;
+    if (this.earthAtmoMat) {
+      this.earthAtmoMat.opacity =
+        0.14 * dayFactor + 0.18 * twilightFactor + 0.12 * nightFactor;
+    }
 
-    this.roomEnv.updateTimeOfDay(dayFactor, twilightFactor, nightFactor, elapsed);
+    this.roomEnv.updateTimeOfDay(
+      dayFactor,
+      twilightFactor,
+      nightFactor,
+      elapsed,
+      this.camera.position,
+    );
     this.terrain.update(elapsed, dt, nightFactor);
 
     // 6. Update Placed Objects (Bounce, Windmill, Windows, Lighthouse, Campfire, Watchtower Flag, Butterflies)
@@ -5961,6 +6257,12 @@ export class PocketWorldController {
     this.spacePlanets = [];
     if (this.spaceGroup) {
       disposeHierarchy(this.spaceGroup);
+    }
+    if (this.solarSunGroup) {
+      disposeHierarchy(this.solarSunGroup);
+    }
+    if (this.earthSystemGroup) {
+      disposeHierarchy(this.earthSystemGroup);
     }
     const cleanup = (this as unknown as { _cleanup?: () => void })._cleanup;
     if (cleanup) cleanup();

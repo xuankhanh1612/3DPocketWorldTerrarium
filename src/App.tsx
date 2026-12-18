@@ -14,10 +14,12 @@ import {
   Fan,
   Flame,
   Flower2,
+  Globe,
   Home,
   LampFloor,
   Moon,
   Mountain,
+  Orbit,
   Palette,
   Pencil,
   Play,
@@ -53,6 +55,7 @@ import {
 } from './types/multiplayer';
 import {
   CameraViewId,
+  CelestialFocusTarget,
   SpacePlanetConfig,
   TimeMode,
   TOOL_DEFINITIONS,
@@ -160,6 +163,7 @@ export default function App() {
     dayCount: 1,
     activeTool: 'tree',
     activeView: 'orb',
+    celestialFocus: 'earth',
     activeTheme: 'meadow',
     interactionMode: 'spin',
     autoRotate: false,
@@ -802,25 +806,90 @@ export default function App() {
           aria-label="Interactive 3D Pocket World Terrarium Planet"
         />
 
-        {/* Focused X,Y,Z Planet Banner */}
-        {!worldState.tourActive && !webglLost && focusedSpacePlanet && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-24px)] px-3 py-1.5 rounded-xl bg-[#faf5ec]/95 border border-[#d8cbb6] text-[#382f27] shadow-lg flex items-center gap-2.5">
-            <Axis3d className="w-3.5 h-3.5 text-[#4c6b3c] shrink-0" />
-            <span className="text-xs font-semibold text-[#2b221b] truncate">
-              {focusedSpacePlanet.name}
-            </span>
-            <span className="hidden sm:inline text-[11px] text-[#695b4c] font-mono-tabular whitespace-nowrap">
-              ({focusedSpacePlanet.x}, {focusedSpacePlanet.y},{' '}
-              {focusedSpacePlanet.z})
-            </span>
-            <button
-              type="button"
-              onClick={() => controllerRef.current?.focusSpacePlanet(null)}
-              className="px-2 py-1 rounded-lg bg-[#f3ede2] border border-[#d6c8b4] text-[11px] font-medium text-[#2b221b] hover:bg-[#e8decb] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+        {/* Celestial Scale Focus Bar & Focused X,Y,Z Planet Banner */}
+        {!worldState.tourActive && !webglLost && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-24px)] flex flex-col items-center gap-1.5">
+            <div
+              role="toolbar"
+              aria-label="Chọn thiên thể quan sát theo tỷ lệ thực"
+              className="px-1.5 py-1 rounded-xl bg-[#faf5ec]/95 border border-[#d8cbb6] text-[#382f27] shadow-lg flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full"
             >
-              <Home className="w-3 h-3 shrink-0" />
-              <span>Về (0, 0, 0)</span>
-            </button>
+              {(
+                [
+                  {
+                    id: 'earth',
+                    label: 'Trái Đất',
+                    icon: <Globe className="w-3.5 h-3.5 shrink-0" />,
+                  },
+                  {
+                    id: 'moon',
+                    label: 'Mặt Trăng',
+                    icon: <Moon className="w-3.5 h-3.5 shrink-0" />,
+                  },
+                  {
+                    id: 'sun',
+                    label: 'Mặt Trời (0,0,0)',
+                    icon: <Sun className="w-3.5 h-3.5 shrink-0" />,
+                  },
+                  {
+                    id: 'earth_moon',
+                    label: 'Trái Đất – Trăng',
+                    icon: <Orbit className="w-3.5 h-3.5 shrink-0" />,
+                  },
+                  {
+                    id: 'solar_system',
+                    label: 'Hệ Mặt Trời',
+                    icon: <Sparkles className="w-3.5 h-3.5 shrink-0" />,
+                  },
+                ] as {
+                  id: CelestialFocusTarget;
+                  label: string;
+                  icon: React.ReactNode;
+                }[]
+              ).map((item) => {
+                const active =
+                  worldState.celestialFocus === item.id && !focusedSpacePlanet;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() =>
+                      controllerRef.current?.focusCelestialBody(item.id)
+                    }
+                    aria-pressed={active}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#382f27] text-[#fcf8f0] shadow-xs'
+                        : 'text-[#4a3e33] hover:bg-[#eae1d3]'
+                    }`}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {focusedSpacePlanet && (
+              <div className="px-3 py-1.5 rounded-xl bg-[#faf5ec]/95 border border-[#d8cbb6] text-[#382f27] shadow-lg flex items-center gap-2.5">
+                <Axis3d className="w-3.5 h-3.5 text-[#4c6b3c] shrink-0" />
+                <span className="text-xs font-semibold text-[#2b221b] truncate">
+                  {focusedSpacePlanet.name}
+                </span>
+                <span className="hidden sm:inline text-[11px] text-[#695b4c] font-mono-tabular whitespace-nowrap">
+                  ({focusedSpacePlanet.x}, {focusedSpacePlanet.y},{' '}
+                  {focusedSpacePlanet.z})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => controllerRef.current?.focusSpacePlanet(null)}
+                  className="px-2 py-1 rounded-lg bg-[#f3ede2] border border-[#d6c8b4] text-[11px] font-medium text-[#2b221b] hover:bg-[#e8decb] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Home className="w-3 h-3 shrink-0" />
+                  <span>Về Trái Đất</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
