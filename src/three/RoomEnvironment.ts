@@ -69,6 +69,23 @@ export function createRoomEnvironment(
         return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
       }
 
+      // Star field on a cube-like projection of the view direction (even density, no pole pinch).
+      float starLayer(vec3 d, float cells, float threshold, float radius, float speed) {
+        vec3 a = abs(d);
+        vec2 uv; float face;
+        if (a.x >= a.y && a.x >= a.z) { uv = d.yz / a.x; face = d.x > 0.0 ? 1.0 : 2.0; }
+        else if (a.y >= a.z) { uv = d.xz / a.y; face = d.y > 0.0 ? 3.0 : 4.0; }
+        else { uv = d.xy / a.z; face = d.z > 0.0 ? 5.0 : 6.0; }
+        vec2 g = uv * cells;
+        vec2 cell = floor(g);
+        float n = hash(cell + face * 37.1);
+        if (n < threshold) return 0.0;
+        vec2 center = vec2(hash(cell + 11.7 + face), hash(cell + 3.3 - face)) * 0.6 + 0.2;
+        float dist = length(fract(g) - center);
+        float twinkle = 0.6 + 0.4 * sin(uTime * speed + n * 90.0);
+        return smoothstep(radius, radius * 0.25, dist) * twinkle;
+      }
+
       void main() {
         vec3 dir = normalize(vLocalDir);
         float h = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
@@ -110,19 +127,11 @@ export function createRoomEnvironment(
         // Full 360° twinkling outer space starfield (subtle in Day, rich in Twilight/Night/Cosmic themes)
         float starVisibility = clamp(0.18 * uDayFactor + uTwilightFactor * 0.68 + uNightFactor + uStarBoost, 0.0, 1.0);
         if (starVisibility > 0.01) {
-          vec2 grid1 = floor(vUv * vec2(320.0, 160.0));
-          float n1 = hash(grid1);
-          if (n1 > 0.989) {
-            float twinkle = 0.55 + 0.45 * sin(uTime * 2.4 + n1 * 90.0);
-            sky += vec3(0.94, 0.96, 1.0) * twinkle * starVisibility;
-          }
-          vec2 grid2 = floor(vUv * vec2(170.0, 85.0));
-          float n2 = hash(grid2 + 17.3);
-          if (n2 > 0.994) {
-            float twinkle2 = 0.65 + 0.35 * sin(uTime * 1.7 + n2 * 64.0);
-            vec3 tintStar = mix(vec3(1.0, 0.92, 0.80), vec3(0.78, 0.88, 1.0), fract(n2 * 73.1));
-            sky += tintStar * twinkle2 * starVisibility * 1.15;
-          }
+          // Round point stars: one candidate per cell of a direction-based grid, drawn as a small
+          // soft disc at a random spot in the cell (cells, not pixels, so no square blocks).
+          sky += starLayer(dir, 260.0, 0.955, 0.16, 2.4) * vec3(0.94, 0.96, 1.0) * starVisibility;
+          vec3 tintStar = mix(vec3(1.0, 0.92, 0.80), vec3(0.78, 0.88, 1.0), 0.5 + 0.5 * sin(dir.x * 41.0));
+          sky += starLayer(dir.zxy, 140.0, 0.975, 0.2, 1.7) * tintStar * starVisibility * 1.15;
         }
 
         gl_FragColor = vec4(sky, 1.0);
