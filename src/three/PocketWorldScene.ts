@@ -87,6 +87,12 @@ const EARTH_MOON_DISTANCE = EARTH_RADIUS * (384400 / 6371); // ≈ 45.252
 const SUN_RADIUS = EARTH_RADIUS * (696340 / 6371); // ≈ 81.974
 const SUN_EARTH_DISTANCE = EARTH_RADIUS * (149597870 / 6371); // ≈ 17,610.8
 const EARTH_ORIGIN = new THREE.Vector3(SUN_EARTH_DISTANCE, 0, 0);
+// One Earth day in the app = one turn of the turntable spin (2π / EARTH_SPIN_RATE ≈ 19.6 s).
+const EARTH_SPIN_RATE = 0.32; // rad/s
+// The Moon goes once round the Earth every 27.32 days (sidereal month), so its orbit runs
+// 27.32× slower than one Earth day. It is tidally locked: the same face always looks at Earth.
+const SIDEREAL_MONTH_DAYS = 27.321661;
+const MOON_ORBIT_RATE = EARTH_SPIN_RATE / SIDEREAL_MONTH_DAYS; // rad/s
 
 const DEFAULT_ORB_OFFSET = new THREE.Vector3(-1.38, 0.76, 3.85);
 const DEFAULT_ORB_LOOK_OFFSET = new THREE.Vector3(0.0, -0.06, 0.0);
@@ -148,6 +154,8 @@ export class PocketWorldController {
   private moonGroup!: THREE.Group;
   private moonLight!: THREE.DirectionalLight;
   private moonOrbitAngle = -0.58;
+  private earthOrbitLineMat!: THREE.LineBasicMaterial;
+  private moonOrbitLineMat!: THREE.LineBasicMaterial;
   private prevMoonWorldPos = new THREE.Vector3();
   private firefliesPoints!: THREE.Points;
   private firefliesMat!: THREE.PointsMaterial;
@@ -531,24 +539,26 @@ export class PocketWorldController {
     coronaSprite.scale.setScalar(SUN_RADIUS * 5.6);
     this.solarSunGroup.add(coronaSprite);
 
-    // Subtle 1 AU ecliptic orbit ring around (0, 0, 0) passing through Earth
-    const earthOrbitGeo = new THREE.RingGeometry(
-      SUN_EARTH_DISTANCE - 48,
-      SUN_EARTH_DISTANCE + 48,
-      256,
+    // 1 AU ecliptic orbit around (0, 0, 0) through Earth: a 1-pixel line (a wide ring would cut
+    // across the view as a pale band near Earth). It fades out when the camera is close to Earth.
+    const orbitPts: THREE.Vector3[] = [];
+    const ORBIT_SEGMENTS = 1024;
+    for (let i = 0; i < ORBIT_SEGMENTS; i++) {
+      const a = (i / ORBIT_SEGMENTS) * Math.PI * 2;
+      orbitPts.push(new THREE.Vector3(Math.cos(a) * SUN_EARTH_DISTANCE, 0, Math.sin(a) * SUN_EARTH_DISTANCE));
+    }
+    this.earthOrbitLineMat = new THREE.LineBasicMaterial({
+      color: '#9fc8ff',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const earthOrbitLine = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(orbitPts),
+      this.earthOrbitLineMat,
     );
-    earthOrbitGeo.rotateX(-Math.PI / 2);
-    const earthOrbitRing = new THREE.Mesh(
-      earthOrbitGeo,
-      new THREE.MeshBasicMaterial({
-        color: '#9fc8ff',
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.22,
-        depthWrite: false,
-      }),
-    );
-    this.solarSunGroup.add(earthOrbitRing);
+    earthOrbitLine.frustumCulled = false;
+    this.solarSunGroup.add(earthOrbitLine);
 
     // Layer-1 PointLight at (0,0,0) (decay = 0) illuminates the Moon's true lunar phases from the Sun
     this.solarPointLight = new THREE.PointLight('#fff6dc', 2.25, 0, 0);
@@ -575,23 +585,25 @@ export class PocketWorldController {
     this.moonOrbitTiltGroup.rotation.x = 0.09; // 5.14° real lunar orbital inclination
     this.earthSystemGroup.add(this.moonOrbitTiltGroup);
 
-    const moonOrbitRingGeo = new THREE.RingGeometry(
-      EARTH_MOON_DISTANCE - 0.09,
-      EARTH_MOON_DISTANCE + 0.09,
-      192,
+    // Moon orbit (r = 384,400 km, 5.14° tilt) as a 1-pixel line; it fades when the camera is
+    // right next to the Moon so it does not cut through the lunar disc.
+    const moonOrbitPts: THREE.Vector3[] = [];
+    for (let i = 0; i < 512; i++) {
+      const a = (i / 512) * Math.PI * 2;
+      moonOrbitPts.push(new THREE.Vector3(Math.cos(a) * EARTH_MOON_DISTANCE, 0, Math.sin(a) * EARTH_MOON_DISTANCE));
+    }
+    this.moonOrbitLineMat = new THREE.LineBasicMaterial({
+      color: '#b8d2ff',
+      transparent: true,
+      opacity: 0.4,
+      depthWrite: false,
+    });
+    const moonOrbitLine = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints(moonOrbitPts),
+      this.moonOrbitLineMat,
     );
-    moonOrbitRingGeo.rotateX(-Math.PI / 2);
-    const moonOrbitRing = new THREE.Mesh(
-      moonOrbitRingGeo,
-      new THREE.MeshBasicMaterial({
-        color: '#b8d2ff',
-        side: THREE.DoubleSide,
-        transparent: true,
-        opacity: 0.24,
-        depthWrite: false,
-      }),
-    );
-    this.moonOrbitTiltGroup.add(moonOrbitRing);
+    moonOrbitLine.frustumCulled = false;
+    this.moonOrbitTiltGroup.add(moonOrbitLine);
 
     this.moonOrbitGroup = new THREE.Group();
     this.moonOrbitGroup.rotation.y = this.moonOrbitAngle;
@@ -4656,7 +4668,7 @@ export class PocketWorldController {
           this.angularVelocity.multiplyScalar(0.94); // Gentle inertia damping
         } else if (this.autoRotate) {
           // Gentle continuous 3D turntable rotation
-          this.applyPlanetSpin(dt * 0.32, 0, 0);
+          this.applyPlanetSpin(dt * EARTH_SPIN_RATE, 0, 0);
         }
       }
     }
@@ -4667,13 +4679,13 @@ export class PocketWorldController {
     this.solarSunShaderMat.uniforms.uTime.value = elapsed;
     this.solarSunGroup.rotation.y = elapsed * 0.025;
 
-    this.moonOrbitAngle += dt * 0.085;
+    this.moonOrbitAngle += dt * MOON_ORBIT_RATE;
     this.moonOrbitGroup.rotation.y = this.moonOrbitAngle;
     this.moonOrbitGroup.updateMatrixWorld(true);
     const moonBody = this.moonGroup.getObjectByName('moonBody');
     if (moonBody) {
-      // Tidally gentle spin matching orbital revolution
-      moonBody.rotation.y = elapsed * 0.06;
+      // Tidally locked: the body turns with its orbit group, so it needs no spin of its own.
+      moonBody.rotation.y = 0;
     }
 
     const moonWorldPos = new THREE.Vector3();
@@ -4693,6 +4705,16 @@ export class PocketWorldController {
     this.camCurrentLook.lerp(this.camTargetLook, camLerp);
     this.camera.position.copy(this.camCurrentPos);
     this.camera.lookAt(this.camCurrentLook);
+
+    // Earth's 1 AU orbit line shows only from far away (solar-system and Sun views).
+    if (this.earthOrbitLineMat) {
+      const camToEarth = this.camera.position.distanceTo(EARTH_ORIGIN);
+      this.earthOrbitLineMat.opacity = 0.45 * THREE.MathUtils.smoothstep(camToEarth, 400, 2500);
+    }
+    if (this.moonOrbitLineMat) {
+      const camToMoon = this.camera.position.distanceTo(moonWorldPos);
+      this.moonOrbitLineMat.opacity = 0.4 * THREE.MathUtils.smoothstep(camToMoon, 2, 10);
+    }
 
     // 5. Compute Day / Blue Twilight / Night factors from timeOfDay (0..1)
     const t = this.timeOfDay;
